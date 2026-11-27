@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { CREATOR_BINDING } from "./creatorRead.service";
 import { createCreatorWebBudgetAdapters, createCreatorWebCapAdapters, quarantineBubpaUnknownLease, queueCreatorAutoCheckFailureAlert } from "./creatorWebBudget.adapters";
-import type { WebAutoBudgetProof, WebBudgetSource } from "./creatorWebBudget.service";
+import type { WebAutoBudgetProof, WebBudgetContext, WebBudgetSource } from "./creatorWebBudget.service";
 import { configuredCreatorAutoBudgetMode, configuredCreatorWebBudgetMode, configuredPpanSpendTrendLive, creatorBudgetPolicyPath,
   LIVE_ROOM_SPEND_TREND, type CreatorBudgetScope } from "./creatorBudgetScope";
 
@@ -55,7 +55,8 @@ function harness(options: { mode?: string; competing?: boolean; nativeUnknown?: 
   identityLive?: "ongoing" | "ended" | "missing"; now?: () => Date;
   readbackInfo?: (data: Record<string, unknown>, read: number) => Record<string, unknown>;
   readbackList?: (data: Record<string, unknown>, read: number) => Record<string, unknown>;
-  providerResponse?: () => Response; sleep?: (ms: number) => Promise<void> } = {}) {
+  providerResponse?: () => Response; sleep?: (ms: number) => Promise<void>;
+  cancelLocked?: boolean; cancelReply?: Record<string, unknown>; expectedCancelCampaign?: string } = {}) {
   const calls: { host: string; path: string; method: string }[] = [];
   const queries: { path: string; query: Record<string, string> }[] = [];
   const extra = options.extraClient ? { ...SRIHIW, clientId: options.extraClient,
@@ -95,6 +96,12 @@ function harness(options: { mode?: string; competing?: boolean; nativeUnknown?: 
       if (url.pathname.endsWith("/finish")) {
         expect(JSON.parse(String(init?.body))).toEqual({ operationId: OP, outcome: "NOT_SENT" });
         return Response.json({ schemaVersion: 1, operationId: OP, outcome: "NOT_SENT", locked: false });
+      }
+      if (url.pathname.endsWith("/cancel-not-sent")) {
+        expect(JSON.parse(String(init?.body))).toEqual({ operationId: OP, revision: 4, providerNotSent: true,
+          ...(options.expectedCancelCampaign !== undefined ? { campaignId: options.expectedCancelCampaign } : {}) });
+        return Response.json(options.cancelReply ?? { schemaVersion: 1, clientId: extra?.clientId ?? "punpan_020", operationId: OP,
+          status: "NOT_SENT", acquireCancelled: true, locked: options.cancelLocked ?? false });
       }
       expect(method).toBe("GET");
       return Response.json(reply);
@@ -263,7 +270,7 @@ describe("exact GMV campaign delivery telemetry", () => {
     const latest = await h.adapters.readScheduledLiveContext!(CAMPAIGN, ROOM, true);
     expect(latest.nonRoiSettingsFingerprint).toBe(old.nonRoiSettingsFingerprint);
     expect(latest.fingerprint).not.toBe(input.fingerprint);
-    expect(await h.adapters.dispatch({ ...input, evidenceMode: LIVE_ROOM_SPEND_TREND, autoDetectLive: true })).toEqual({ outcome: "NOT_SENT" });
+    expect(await h.adapters.dispatch({ ...input, evidenceMode: LIVE_ROOM_SPEND_TREND, autoDetectLive: true })).toMatchObject({ outcome: "NOT_SENT", failureCode: "PRE_SEND_BASELINE_CHANGED" });
     expect(h.providerPosts()).toHaveLength(0);
   });
 });
@@ -368,7 +375,7 @@ describe("verified room dispatch boundary", () => {
   it.each(["not-authorized", "room-ended", "room-missing", "non-exact"] as const)("keeps the hybrid send closed when %s", async scenario => {
     const h = harness({ scheduledLive: scenario !== "not-authorized", room: scenario === "room-missing" ? undefined : scenario === "room-ended" ? "END" : "ONGOING" });
     const input = await h.input(scenario === "non-exact" ? 336_001 : 336_000, "auto");
-    await expect(h.adapters.dispatch({ ...input, evidenceMode: LIVE_ROOM_SPEND_TREND })).resolves.toEqual({ outcome: "NOT_SENT" });
+    await expect(h.adapters.dispatch({ ...input, evidenceMode: LIVE_ROOM_SPEND_TREND })).resolves.toMatchObject({ outcome: "NOT_SENT" });
     expect(h.providerPosts()).toHaveLength(0);
   });
 
@@ -396,7 +403,7 @@ describe("verified room dispatch boundary", () => {
     h.setSpend("4594.04");
     const input = await h.input(597_200, "auto");
     await expect(h.adapters.dispatch({ ...input, evidenceMode: LIVE_ROOM_SPEND_TREND, autoDetectLive: true, autoRounding: "ceil-baht", ...changes }))
-      .resolves.toEqual({ outcome: "NOT_SENT" });
+      .resolves.toMatchObject({ outcome: "NOT_SENT" });
     expect(h.providerPosts()).toHaveLength(0);
   });
 
@@ -425,7 +432,7 @@ describe("verified room dispatch boundary", () => {
     h.edit(2800.01);
     const { nativeAutoOff: _, noConcurrentChanges: __, ...input } = await h.input(336_001, "auto");
     await expect(h.adapters.dispatch({ ...input, targetBudgetMinor: 336_100, evidenceMode: "spend-trend", autoRounding: "ceil-baht" }))
-      .resolves.toEqual({ outcome: "NOT_SENT" });
+      .resolves.toMatchObject({ outcome: "NOT_SENT" });
     await expect(h.adapters.dispatch({ ...input, evidenceMode: "spend-trend", autoRounding: "floor-satang" }))
       .resolves.toMatchObject({ outcome: "APPLIED_VERIFIED", observedBudgetMinor: 336_001 });
     expect(h.providerPosts()).toHaveLength(1);
@@ -522,10 +529,10 @@ describe("Ppan manual-only verified zero spend", () => {
     expect(h.calls.some(x => x.path.endsWith("/gmv_max/report/get/"))).toBe(false);
     const input = await h.input(336_000, "manual");
     const { nativeAutoOff: _, noConcurrentChanges: __, ...common } = input;
-    expect(await h.adapters.dispatch({ ...input, source: "auto" })).toEqual({ outcome: "NOT_SENT" });
-    expect(await h.adapters.dispatch({ ...common, evidenceMode: "spend-trend" })).toEqual({ outcome: "NOT_SENT" });
+    expect(await h.adapters.dispatch({ ...input, source: "auto" })).toMatchObject({ outcome: "NOT_SENT" });
+    expect(await h.adapters.dispatch({ ...common, evidenceMode: "spend-trend" })).toMatchObject({ outcome: "NOT_SENT" });
     h.setDaily(() => ({ page_info: pageInfo(1), list: [dailyRow(CAMPAIGN, "0.01")] }));
-    expect(await h.adapters.dispatch(input)).toEqual({ outcome: "NOT_SENT" });
+    expect(await h.adapters.dispatch(input)).toMatchObject({ outcome: "NOT_SENT" });
     expect(h.providerPosts()).toHaveLength(0);
   });
 
@@ -533,7 +540,7 @@ describe("Ppan manual-only verified zero spend", () => {
     const h = harness({ targetAbsent: true });
     const input = await h.input(310_000, "manual");
     h.setOtherSpend("4000.01");
-    expect(await h.adapters.dispatch(input)).toEqual({ outcome: "NOT_SENT" });
+    expect(await h.adapters.dispatch(input)).toMatchObject({ outcome: "NOT_SENT", failureCode: "PRE_SEND_CAP_REACHED" });
     expect(h.providerPosts()).toHaveLength(0);
   });
 });
@@ -591,7 +598,7 @@ describe("Ppan web budget boundary", () => {
 
   it.each(["disabled", "dry-run"])("does not dispatch in mode %s", async mode => {
     const h = harness({ mode });
-    expect(await h.adapters.dispatch(await h.input())).toEqual({ outcome: "NOT_SENT" });
+    expect(await h.adapters.dispatch(await h.input())).toMatchObject({ outcome: "NOT_SENT", failureCode: "PRE_SEND_AUTHORITY_CHANGED" });
     expect(h.providerPosts()).toHaveLength(0);
   });
 
@@ -603,13 +610,14 @@ describe("Ppan web budget boundary", () => {
     if (scenario === "client cap") h.setOtherSpend("4000.00");
     if (scenario === "expires") input.notAfter = "2025-03-15T09:00:02.000Z";
     if (scenario === "revoked operator") input.canSend = async () => false;
-    expect(await h.adapters.dispatch(input)).toEqual({ outcome: "NOT_SENT" });
+    expect(await h.adapters.dispatch(input)).toMatchObject({ outcome: "NOT_SENT" });
     expect(h.providerPosts()).toHaveLength(0);
   });
 
-  it.each(["unknown", "roi-drift", "reject-with-drift", "reject"] as const)("never resends a provider result: %s", async providerResult => {
+  it.each([["unknown", "PROVIDER_POST_TRANSPORT_UNKNOWN"], ["roi-drift", "READBACK_SETTINGS_CHANGED"],
+    ["reject-with-drift", "PROVIDER_RESPONSE_NOT_SUCCESS"], ["reject", "PROVIDER_RESPONSE_NOT_SUCCESS"]] as const)("never resends a provider result: %s", async (providerResult, failureCode) => {
     const h = harness({ providerResult });
-    expect(await h.adapters.dispatch(await h.input())).toEqual({ outcome: "OUTCOME_UNKNOWN" });
+    expect(await h.adapters.dispatch(await h.input())).toEqual({ outcome: "OUTCOME_UNKNOWN", failureCode });
     expect(h.providerPosts()).toHaveLength(1);
   });
 });
@@ -635,7 +643,7 @@ describe("Srihiw exact budget writer boundary", () => {
   });
   it("keeps a Ppan live flag from enabling Srihiw and fails closed on a foreign row", async () => {
     const disabled = harness({ extra: true });
-    expect(await disabled.adapters.dispatch(await disabled.input())).toEqual({ outcome: "NOT_SENT" });
+    expect(await disabled.adapters.dispatch(await disabled.input())).toMatchObject({ outcome: "NOT_SENT", failureCode: "PRE_SEND_AUTHORITY_CHANGED" });
     expect(disabled.providerPosts()).toHaveLength(0);
     const cross = harness({ extra: true, extraLive: true, wrongProviderScope: true });
     await expect(cross.input()).rejects.toThrow();
@@ -646,7 +654,7 @@ describe("Srihiw exact budget writer boundary", () => {
 describe("additional exact live budget scopes", () => {
   it.each(["nnshop5719", "ashopbytheta"] as const)("%s uses its own lease, exact advertiser token and a single budget-only send", async extraClient => {
     const blocked = harness({ extraClient });
-    expect(await blocked.adapters.dispatch(await blocked.input())).toEqual({ outcome: "NOT_SENT" });
+    expect(await blocked.adapters.dispatch(await blocked.input())).toMatchObject({ outcome: "NOT_SENT", failureCode: "PRE_SEND_AUTHORITY_CHANGED" });
     expect(blocked.providerPosts()).toHaveLength(0);
     const h = harness({ extraClient, extraLive: true });
     expect(await h.adapters.acquireLease(OP, 4)).toMatchObject({ locked: true, operationId: OP });
@@ -714,8 +722,37 @@ describe("Web-only cap policy bridge", () => {
   });
 });
 
-describe("Bubpa-only bounded readback convergence", () => {
-  const fixture = { extraClient: "bubpa_shop189", extraLive: true } as const;
+describe.each(SCHEDULED_SCOPES)("%s bounded readback convergence", (clientId, scope) => {
+  const fixture = { ...scope, extraLive: true };
+
+  it.each([
+    ["input", "PRE_SEND_INPUT_UNVERIFIED"], ["context", "PRE_SEND_CONTEXT_UNAVAILABLE"], ["recheck", "PRE_SEND_RECHECK_FAILED"],
+    ["authority", "PRE_SEND_AUTHORITY_CHANGED"], ["day", "PRE_SEND_REPORTING_DAY_CHANGED"], ["live", "PRE_SEND_LIVE_UNVERIFIED"],
+    ["deadline", "PRE_SEND_DEADLINE_EXPIRED"], ["stale", "PRE_SEND_CONTEXT_STALE"], ["baseline", "PRE_SEND_BASELINE_CHANGED"],
+    ["native", "PRE_SEND_NATIVE_AUTO_CONFLICT"], ["spent", "PRE_SEND_TARGET_ALREADY_SPENT"],
+    ["cap-projection", "PRE_SEND_CAP_REACHED"], ["cap-target", "PRE_SEND_CAP_REACHED"],
+  ] as const)("classifies rejected %s safely without changing the no-POST boundary", async (scenario, failureCode) => {
+    const h = harness({ ...fixture, competing: scenario === "native", mode: scenario === "authority" ? "disabled" : "live",
+      ...(scenario === "live" ? { scheduledLive: true, nativeUnknown: true, detectRoom: true, roomCost: "10.00" } : {}) });
+    const canSend = async (latest: WebBudgetContext) => {
+      if (scenario === "stale") latest.observedAt = "2025-03-15T08:59:34.000Z";
+      return scenario !== "recheck";
+    };
+    const input = { ...await h.input(scenario === "live" ? 336000 : 310000, scenario === "live" ? "auto" : undefined), canSend,
+      ...(scenario === "live" ? { evidenceMode: LIVE_ROOM_SPEND_TREND, autoDetectLive: true as const, autoRounding: "ceil-baht" as const } : {}) };
+    if (scenario === "input") input.targetBudgetMinor = input.expectedBudgetMinor;
+    if (scenario === "context") h.setRoi(Number.NaN);
+    if (scenario === "day") input.reportingDate = "2025-03-14";
+    if (scenario === "deadline") input.notAfter = "2025-03-15T09:00:02.000Z";
+    if (scenario === "baseline") h.edit(2900);
+    if (scenario === "spent") h.setSpend("3100.00");
+    if (scenario === "cap-projection") h.setOtherSpend("4000.00");
+    if (scenario === "cap-target") input.campaignCapMinor = input.targetBudgetMinor - 1;
+    const result = await h.adapters.dispatch(input);
+    expect(result).toEqual({ outcome: "NOT_SENT", failureCode });
+    expect(h.providerPosts()).toHaveLength(0); expect(h.readbackCounts()).toEqual({ info: 0, list: 0 });
+    expect(JSON.stringify(result)).not.toContain(TOKEN); expect(JSON.stringify(result)).not.toContain(KEY);
+  });
 
   it("retries only GETs and accepts two exact target readbacks after a stale first pair", async () => {
     const pauses: number[] = [];
@@ -777,12 +814,6 @@ describe("Bubpa-only bounded readback convergence", () => {
     } finally { warning.mockRestore(); }
   });
 
-  it("keeps non-Bubpa scopes at one GET pair", async () => {
-    const h = harness({ readbackInfo: data => ({ ...data, budget: 2800 }) });
-    await expect(h.adapters.dispatch(await h.input())).resolves.toEqual({ outcome: "OUTCOME_UNKNOWN" });
-    expect(h.readbackCounts()).toEqual({ info: 2, list: 2 }); expect(h.providerPosts()).toHaveLength(1);
-  });
-
   it("also converges for verified-room Auto without issuing a second provider POST", async () => {
     const h = harness({ ...fixture, scheduledLive: true, nativeUnknown: true, room: "ONGOING", detectRoom: true, roomCost: "10.00",
       readbackInfo: (data, read) => read <= 2 ? { ...data, budget: 2800 } : data });
@@ -796,6 +827,7 @@ describe("Bubpa-only bounded readback convergence", () => {
     ["HTTP failure", () => Response.json({ code: 0 }, { status: 503 }), "PROVIDER_RESPONSE_NOT_SUCCESS"],
     ["malformed body", () => new Response(`not-json:${TOKEN}`), "PROVIDER_RESPONSE_UNVERIFIED"],
     ["wrong scope", () => Response.json({ code: 0, data: { campaign_id: OTHER_CAMPAIGN } }), "PROVIDER_RESPONSE_SCOPE_MISMATCH"],
+    ["wrong advertiser", () => Response.json({ code: 0, data: { advertiser_id: OTHER_CAMPAIGN } }), "PROVIDER_RESPONSE_SCOPE_MISMATCH"],
     ["transport failure", () => { throw new Error(TOKEN); }, "PROVIDER_POST_TRANSPORT_UNKNOWN"],
   ] as const)("records a safe %s without readback retries or POST replay", async (_label, providerResponse, failureCode) => {
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -804,21 +836,100 @@ describe("Bubpa-only bounded readback convergence", () => {
       const result = await h.adapters.dispatch(await h.input());
       expect(result).toEqual({ outcome: "OUTCOME_UNKNOWN", failureCode });
       expect(h.readbackCounts()).toEqual({ info: 0, list: 0 }); expect(h.providerPosts()).toHaveLength(1);
+      expect(warning.mock.calls[0][1]).toMatchObject({ clientId, campaignId: CAMPAIGN, failureCode });
       expect(JSON.stringify([result, warning.mock.calls])).not.toContain(TOKEN);
       expect(JSON.stringify(warning.mock.calls)).not.toContain(KEY);
     } finally { warning.mockRestore(); }
   });
 
-  it("never logs a token echoed as a provider request ID", async () => {
+  it.each([TOKEN, KEY])("never logs a credential echoed as a provider request ID: %s", async echoed => {
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const h = harness({ ...fixture, providerResponse: () => Response.json({ code: 123, request_id: TOKEN, message: TOKEN }) });
+      const h = harness({ ...fixture, providerResponse: () => Response.json({ code: 123, request_id: echoed, message: echoed }) });
       await h.adapters.dispatch(await h.input());
       expect(warning).toHaveBeenCalledTimes(1);
       expect(warning.mock.calls[0][1]).toMatchObject({ failureCode: "PROVIDER_RESPONSE_NOT_SUCCESS", providerCode: 123, providerStatus: 200 });
       expect(warning.mock.calls[0][1]).not.toHaveProperty("providerRequestId", TOKEN);
       expect(JSON.stringify(warning.mock.calls)).not.toContain(TOKEN);
+      expect(JSON.stringify(warning.mock.calls)).not.toContain(KEY);
     } finally { warning.mockRestore(); }
+  });
+
+  it("waits for a stable LIST modify-time as well as two exact target budgets", async () => {
+    const h = harness({ ...fixture, readbackList: (data, read) => ({ ...data, list: (data.list as Record<string, unknown>[])
+      .map(row => ({ ...row, modify_time: read === 1 ? "2025-03-15 09:00:00" : "2025-03-15 09:00:01" })) }) });
+    await expect(h.adapters.dispatch(await h.input())).resolves.toMatchObject({ outcome: "APPLIED_VERIFIED" });
+    expect(h.readbackCounts()).toEqual({ info: 4, list: 4 }); expect(h.providerPosts()).toHaveLength(1);
+  });
+
+  it("does not accept just one matching budget followed by a stale second read", async () => {
+    const h = harness({ ...fixture, readbackInfo: (data, read) => read === 2 ? { ...data, budget: 2800 } : data });
+    await expect(h.adapters.dispatch(await h.input())).resolves.toMatchObject({ outcome: "APPLIED_VERIFIED" });
+    expect(h.readbackCounts()).toEqual({ info: 4, list: 4 }); expect(h.providerPosts()).toHaveLength(1);
+  });
+
+  it("recovers a transient GET error without exposing its body or retrying POST", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const h = harness({ ...fixture, readbackInfo: (data, read) => { if (read === 1) throw new Error(TOKEN); return data; } });
+      await expect(h.adapters.dispatch(await h.input())).resolves.toMatchObject({ outcome: "APPLIED_VERIFIED" });
+      expect(h.readbackCounts()).toEqual({ info: 3, list: 2 }); expect(h.providerPosts()).toHaveLength(1);
+      expect(warning).not.toHaveBeenCalled();
+    } finally { warning.mockRestore(); }
+  });
+
+  it("also enforces an earlier operation deadline without accepting late matching reads", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      let clock = Date.parse(NOW);
+      const h = harness({ ...fixture, now: () => new Date(clock), readbackList: (data, read) => { if (read === 2) clock += 12001; return data; } });
+      const input = { ...await h.input(), notAfter: new Date(clock + 12000).toISOString() };
+      await expect(h.adapters.dispatch(input)).resolves.toEqual({ outcome: "OUTCOME_UNKNOWN", failureCode: "READBACK_UNAVAILABLE" });
+      expect(h.readbackCounts()).toEqual({ info: 2, list: 2 }); expect(h.providerPosts()).toHaveLength(1);
+    } finally { warning.mockRestore(); }
+  });
+
+  it("never falls back to a foreign identity or advertiser during Auto readback retries", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const h = harness({ ...fixture, scheduledLive: true, nativeUnknown: true, room: "ONGOING", detectRoom: true, roomCost: "10.00",
+        readbackInfo: data => ({ ...data, identity_list: [{ ...(data.identity_list as Record<string, unknown>[])[0], identity_id: "unverified-other-identity" }] }) });
+      const input = { ...await h.input(336000, "auto"), evidenceMode: LIVE_ROOM_SPEND_TREND, autoDetectLive: true as const, autoRounding: "ceil-baht" as const };
+      await expect(h.adapters.dispatch(input)).resolves.toEqual({ outcome: "OUTCOME_UNKNOWN", failureCode: "READBACK_UNAVAILABLE" });
+      expect(h.readbackCounts()).toEqual({ info: 3, list: 0 }); expect(h.providerPosts()).toHaveLength(1);
+    } finally { warning.mockRestore(); }
+  });
+});
+
+describe("exact scoped no-send lease cancellation", () => {
+  it.each(SCHEDULED_SCOPES)("cancels only %s's exact operation without requiring a new-write flag or touching TikTok", async (clientId, scope) => {
+    const h = harness({ ...scope, mode: "disabled", cancelLocked: true });
+    await expect(h.adapters.cancelNotSent!(OP, 4)).resolves.toBeUndefined();
+    expect(h.calls).toEqual([{ host: "whale-buddy-ads-control-plane.onrender.com", path: `/internal/automation${creatorBudgetPolicyPath(clientId)}/cancel-not-sent`, method: "POST" }]);
+    expect(h.providerPosts()).toHaveLength(0);
+  });
+
+  it.each([
+    { clientId: "srihiw" }, { operationId: OTHER_CAMPAIGN }, { status: "APPLIED_VERIFIED" }, { acquireCancelled: false },
+    { locked: undefined }, { schemaVersion: 2 }, { unexpected: "not-an-acknowledgment" },
+  ])("rejects a mismatched, incomplete, or non-cancellation receipt %j", async patch => {
+    const h = harness({ cancelReply: { schemaVersion: 1, clientId: "punpan_020", operationId: OP, status: "NOT_SENT", acquireCancelled: true, locked: false, ...patch } });
+    await expect(h.adapters.cancelNotSent!(OP, 4)).rejects.toThrow("WEB_BUDGET_ADAPTER_UNVERIFIED"); expect(h.providerPosts()).toHaveLength(0);
+  });
+
+  it("preserves the explicit recovered-Bubpa campaign boundary without extending it to another scope", async () => {
+    const h = harness({ extraClient: "bubpa_shop189", expectedCancelCampaign: CAMPAIGN });
+    await expect(h.adapters.cancelNotSent!(OP, 4, CAMPAIGN)).resolves.toBeUndefined();
+    const other = harness({ extraClient: "luckyandrich59" });
+    await expect(other.adapters.cancelNotSent!(OP, 4, CAMPAIGN)).rejects.toThrow("WEB_BUDGET_ADAPTER_UNVERIFIED"); expect(other.calls).toHaveLength(0);
+    await expect(h.adapters.cancelNotSent!(OP, 4, "foreign")).rejects.toThrow("WEB_BUDGET_ADAPTER_UNVERIFIED");
+  });
+
+  it("validates exact operation/revision before any network request and rejects unknown scope construction", async () => {
+    const h = harness();
+    await expect(h.adapters.cancelNotSent!("not-an-operation", 4)).rejects.toThrow();
+    await expect(h.adapters.cancelNotSent!(OP, 0)).rejects.toThrow(); expect(h.calls).toHaveLength(0);
+    expect(() => createCreatorWebBudgetAdapters({ extraBinding: { ...SRIHIW, clientId: "not-configured" }, loadToken: async () => TOKEN })).toThrow("WEB_BUDGET_ADAPTER_UNVERIFIED");
   });
 });
 

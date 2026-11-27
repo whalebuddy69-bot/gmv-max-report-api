@@ -7,11 +7,15 @@ import { createCreatorBudgetRecoveryService } from "./creatorBudgetRecovery.serv
 import { createBubpaBudgetRecoveryEvidenceReader } from "./creatorBudgetRecovery.adapters";
 import { createCreatorWebBudgetService, WebBudgetError } from "./creatorWebBudget.service";
 import { createCreatorWebBudgetStore } from "./creatorWebBudget.store";
+import { createCreatorBudgetHandoffStore } from "./creatorBudgetHandoff.store";
+import { createCreatorBudgetHandoffService } from "./creatorBudgetHandoff.service";
+import { createCreatorLineHealthReader } from "./creatorLineHealth.service";
 import { parseExtraAutomationClients, parseVerifiedAutomationBindings } from "./creatorAutomationRegistry.service";
 import { createCreatorAutoBudgetGrantStore } from "./creatorAutoBudget.policy";
 import { createCreatorAutoBudgetService } from "./creatorAutoBudget.service";
 import { createCreatorContinuousAutoBudgetService, type CreatorAutoCheckObservation } from "./creatorContinuousAutoBudget.service";
 import { createCreatorContinuousAutoBudgetStore } from "./creatorContinuousAutoBudget.store";
+import { createCreatorContinuousPollScheduler } from "./creatorContinuousPollScheduler";
 import { createCreatorAutoCheckHealthStore } from "./creatorAutoCheckHealth.store";
 import { verifiedCreatorAutoAlertIdentity } from "./creatorAutoAdvertiserName.service";
 import { createPpanAutoObservabilityStore } from "./ppanAutoObservability.store";
@@ -27,8 +31,10 @@ export { configuredCreatorAutoBudgetMode, configuredCreatorWebBudgetMode } from 
 
 export function createCreatorWebBudgetRuntime() {
   const ledgerReady = new Set<CreatorBudgetScope>();
+  const handoffStore = createCreatorBudgetHandoffStore(AppDataSource);
+  let handoffReady = false, handoffTimer: ReturnType<typeof setInterval> | undefined;
   const continuousReady = new Set<ContinuousCreatorBudgetScope>();
-  let autoLedgerReady = false, timer: ReturnType<typeof setInterval> | undefined;
+  let autoLedgerReady = false;
   const grants = createCreatorAutoBudgetGrantStore(AppDataSource);
   const sessions = createCreatorContinuousAutoBudgetStore(AppDataSource);
   const diagnostics = createPpanAutoObservabilityStore(AppDataSource);
@@ -60,12 +66,14 @@ export function createCreatorWebBudgetRuntime() {
   function makeRuntime(clientId: CreatorBudgetScope, adapters: ReturnType<typeof createCreatorWebBudgetAdapters>,
     reader: ReturnType<typeof createCreatorReader>) {
     const store = createCreatorWebBudgetStore(AppDataSource, clientId);
+    const handoff = createCreatorBudgetHandoffService({clientId,store:handoffStore,adapters});
     const service = createCreatorWebBudgetService({ clientId, store, adapters,
-      mode: () => ledgerReady.has(clientId) ? configuredCreatorWebBudgetMode(process.env, clientId) : "disabled" });
+      deliverHandoff: operationId => handoffReady ? handoff.deliver(operationId) : Promise.resolve(),
+      mode: () => handoffReady && ledgerReady.has(clientId) ? configuredCreatorWebBudgetMode(process.env, clientId) : "disabled" });
     const autoService = isLegacyAutoBudgetScope(clientId) ? createCreatorAutoBudgetService({ clientId, grants, writer: service, ledger: store, adapters, recheckOwner,
       mode: () => autoLedgerReady && ledgerReady.has(clientId) ? (clientId === "nnshop5719" ? configuredCreatorAutoBudgetMode(process.env, clientId) : "shadow") : "disabled",
       discover: async () => (await reader()).campaign?.campaignId ?? null }) : undefined;
-    return { clientId, store, service, autoService };
+    return { clientId, store, service, autoService, handoff };
   }
   const ppanReader = createCreatorReader({ loadToken: loadCreatorToken });
   const ppanAdapters = createCreatorWebBudgetAdapters({ loadToken: loadCreatorToken });
@@ -132,6 +140,10 @@ export function createCreatorWebBudgetRuntime() {
         ...(clientId === "nnshop5719" ? { activeLegacy: () => legacyBusy(clientId) } : {}) };
     }
   }
+  const providerPolls = createCreatorContinuousPollScheduler({
+    beforeMinute: () => { for (const {autoService} of allRuntimes) void autoService?.tick().catch(() => undefined); },
+    tasks: continuousScopes.map(({id,service}) => () => continuousReady.has(id) ? service.tick() : Promise.resolve()),
+  });
   const router = createCreatorWebBudgetRouter({ service: ppan.service, autoService: ppan.autoService, continuousAutoService,
     autoDiagnostics: async ownerId => {
       const view = await diagnostics.status(ownerId);
@@ -147,7 +159,7 @@ export function createCreatorWebBudgetRuntime() {
       }));
       return { ...view, history };
     },
-    capEditor: createCreatorWebCapAdapters(), extraScopes,
+    capEditor: createCreatorWebCapAdapters(), extraScopes, lineHealth: createCreatorLineHealthReader(),
     extraConfigured: () => process.env.CREATOR_READ_ENABLED === "true",
     viewerIds, operatorIds });
   return {
@@ -155,11 +167,14 @@ export function createCreatorWebBudgetRuntime() {
     watchRouter: createPpanAutoWatchRouter({ enabled: () => diagnosticsReady && process.env.CREATOR_READ_ENABLED === "true",
       key: () => process.env.CREATOR_READ_BRIDGE_KEY ?? "", snapshot: () => diagnostics.watchState(checkHealthReady) }),
     async initialize(): Promise<boolean> {
+      // Independent of modes, sessions and creator write flags: terminal manual results also need delivery.
+      // This creates no historical intents and never reclassifies a financial result.
+      try { await handoffStore.ensureSchema(); handoffReady = true; } catch { handoffReady = false; }
       await Promise.all(allRuntimes.map(async ({ clientId, store }) => {
         // Even with all Ppan write/read switches off, a previous continuous
         // session still needs a durable Stop and notification reconciliation.
         if (clientId !== "punpan_020" && clientId !== "srihiw" && configuredCreatorWebBudgetMode(process.env, clientId) === "disabled" && configuredCreatorAutoBudgetMode(process.env, clientId) === "disabled") return;
-        try { await store.ensureSchema(); ledgerReady.add(clientId); }
+        try { await store.ensureSchema(); ledgerReady.add(clientId); handoffReady = true; }
         catch { ledgerReady.delete(clientId); }
       }));
       if (continuousScopes.some(({id}) => configuredCreatorSpendTrendLive(process.env, id)) || allRuntimes.some(({ clientId, autoService }) => !!autoService && ledgerReady.has(clientId) && configuredCreatorAutoBudgetMode(process.env, clientId) !== "disabled")) {
@@ -179,10 +194,12 @@ export function createCreatorWebBudgetRuntime() {
       if (continuousReady.size > 0) {
         try { await checkHealth.ensureSchema(); checkHealthReady = true; } catch { checkHealthReady = false; }
       }
-      if ((autoLedgerReady || continuousReady.size > 0) && !timer) timer = setInterval(() => {
-        for (const { autoService } of allRuntimes) void autoService?.tick().catch(() => undefined);
-        for (const {id, service} of continuousScopes) if (continuousReady.has(id)) void service.tick().catch(() => undefined);
-      }, 60_000).unref();
+      if (autoLedgerReady || continuousReady.size > 0) providerPolls.start();
+      if (handoffReady && !handoffTimer) {
+        const drain = () => { for (const {handoff} of allRuntimes) void handoff.tick().catch(() => undefined); };
+        handoffTimer = setInterval(drain,15_000).unref();
+        drain();
+      }
       return ledgerReady.size > 0;
     },
   };

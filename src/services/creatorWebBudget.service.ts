@@ -22,6 +22,12 @@ export const WEB_BUDGET_PROVIDER_FAILURE_CODES = [
   "PROVIDER_RESPONSE_SCOPE_MISMATCH", "READBACK_UNAVAILABLE", "READBACK_BUDGET_NOT_CONVERGED",
   "READBACK_SETTINGS_CHANGED", "READBACK_NOT_STABLE",
 ] as const;
+export const WEB_BUDGET_PRE_SEND_FAILURE_CODES = [
+  "PRE_SEND_INPUT_UNVERIFIED", "PRE_SEND_CONTEXT_UNAVAILABLE", "PRE_SEND_RECHECK_FAILED",
+  "PRE_SEND_AUTHORITY_CHANGED", "PRE_SEND_REPORTING_DAY_CHANGED", "PRE_SEND_LIVE_UNVERIFIED",
+  "PRE_SEND_DEADLINE_EXPIRED", "PRE_SEND_CONTEXT_STALE", "PRE_SEND_BASELINE_CHANGED",
+  "PRE_SEND_NATIVE_AUTO_CONFLICT", "PRE_SEND_TARGET_ALREADY_SPENT", "PRE_SEND_CAP_REACHED",
+] as const;
 export interface WebBudgetPolicy {
   revision: number; campaignCapMinor: number; clientDailyCapMinor: number; readAt: string; locked: boolean;
   capWriteEnabled?: boolean;
@@ -69,12 +75,13 @@ export interface WebBudgetAdapters {
   readPolicy(): Promise<WebBudgetPolicy>;
   acquireLease(operationId: string, revision: number, autoBudget?: WebAutoBudgetProof, campaignId?: string): Promise<WebBudgetPolicy & { operationId: string; expiresAt: string }>;
   finishLease(operationId: string, outcome: WebBudgetOutcome): Promise<void>;
+  cancelNotSent?(operationId: string, revision: number, campaignId?: string): Promise<void>;
   readContext(expectedCampaignId: string, source?: WebBudgetSource): Promise<WebBudgetContext>;
   readPreArmContext?(expectedCampaignId: string): Promise<WebBudgetPreArmContext | null>;
   readScheduledLiveContext?(expectedCampaignId: string, expectedLiveSessionId?: string, autoDetectLive?: true): Promise<WebBudgetContext>;
   readAutoDetectContext?(expectedCampaignId: string, expectedLiveSessionId?: string): Promise<(WebBudgetPreArmContext & WebBudgetRoomEvidence) | null>;
   dispatch(input: WebBudgetDispatch): Promise<{ outcome: WebBudgetOutcome; observedBudgetMinor?: number; observedFingerprint?: string;
-    failureCode?: typeof WEB_BUDGET_PROVIDER_FAILURE_CODES[number] }>;
+    failureCode?: typeof WEB_BUDGET_PROVIDER_FAILURE_CODES[number] | typeof WEB_BUDGET_PRE_SEND_FAILURE_CODES[number] }>;
 }
 export interface WebBudgetProposal {
   operationId: string; ownerId: number; mode: Exclude<WebBudgetMode, "disabled">;
@@ -84,12 +91,15 @@ export interface WebBudgetProposal {
 }
 export interface WebBudgetRecord extends WebBudgetProposal {
   status: WebBudgetStatus; observedBudgetMinor: number | null; observedFingerprint?: string;
+  leaseHandoff?: "INTENT" | "PENDING" | "ACKED";
 }
 export interface WebBudgetStore {
   create(value: WebBudgetProposal): Promise<void>;
   get(ownerId: number, operationId: string): Promise<WebBudgetRecord | null>;
   hasFence(campaignId?: string): Promise<boolean>;
   reserve(ownerId: number, operationId: string, mode: Exclude<WebBudgetMode, "disabled">): Promise<WebBudgetRecord | null>;
+  /** Commit before requesting a remote lease. Missing/failed persistence must prevent acquisition. */
+  markLeaseAttempted(ownerId: number, operationId: string, cancellationCampaignId?: string): Promise<boolean>;
   finish(ownerId: number, operationId: string, value: {
     status: Exclude<WebBudgetStatus, "PROCESSING" | "PREPARED">; observedBudgetMinor: number | null; reason: string; observedFingerprint?: string;
   }): Promise<WebBudgetRecord>;
@@ -164,8 +174,9 @@ function proposal(record: WebBudgetProposal) {
   return { operationId, mode, campaignId, currentBudgetMinor, targetBudgetMinor, projectedClientSpendMinor, cap, expiresAt };
 }
 
-export function createCreatorWebBudgetService({ store, adapters, mode, clientId = WEB_BUDGET_CLIENT_ID, now = () => new Date() }: {
+export function createCreatorWebBudgetService({ store, adapters, mode, clientId = WEB_BUDGET_CLIENT_ID, now = () => new Date(), deliverHandoff }: {
   store: WebBudgetStore; adapters: WebBudgetAdapters; mode: () => WebBudgetMode; clientId?: CreatorBudgetScope; now?: () => Date;
+  deliverHandoff?: (operationId: string) => Promise<void>;
 }) {
   async function getPolicy() { return checkPolicy(await adapters.readPolicy(), now().getTime()); }
   async function validatedInputs(campaignId: string, current: number, target: number, source: WebBudgetSource, roomTrend = false, autoDetectLive?: true) {
@@ -278,6 +289,9 @@ export function createCreatorWebBudgetService({ store, adapters, mode, clientId 
         if (activeMode === "dry-run") {
           status = "SIMULATED"; reason = "CHECKED_WITHOUT_PROVIDER_WRITE";
         } else {
+          if (!await store.markLeaseAttempted(ownerId,reserved.operationId,cap.writeCampaignId ? reserved.campaignId : undefined)) {
+            reject("BUDGET_LEASE_INTENT_UNAVAILABLE",503,"ยังบันทึกสิทธิ์ส่งคำสั่งไม่ได้ จึงยังไม่ส่งคำสั่งจริง");
+          }
           leaseAttempted = true;
           const rawLease = cap.writeCampaignId ? await adapters.acquireLease(reserved.operationId, reserved.cap.revision,
             autoGuard ? { previousBudgetMinor: reserved.currentBudgetMinor, targetBudgetMinor: reserved.targetBudgetMinor,
@@ -310,9 +324,12 @@ export function createCreatorWebBudgetService({ store, adapters, mode, clientId 
             observedFingerprint = readbackProof;
           } else if (sent?.outcome === "NOT_SENT" || sent?.outcome === "PROVIDER_REJECTED") {
             status = sent.outcome; reason = status;
+            if (status === "NOT_SENT" && sent.failureCode && (WEB_BUDGET_PRE_SEND_FAILURE_CODES as readonly string[]).includes(sent.failureCode)) {
+              reason = sent.failureCode;
+            }
           } else {
             status = "OUTCOME_UNKNOWN";
-            reason = sent?.failureCode && WEB_BUDGET_PROVIDER_FAILURE_CODES.includes(sent.failureCode) ? sent.failureCode : "READBACK_UNVERIFIED";
+            reason = sent?.failureCode && (WEB_BUDGET_PROVIDER_FAILURE_CODES as readonly string[]).includes(sent.failureCode) ? sent.failureCode : "READBACK_UNVERIFIED";
           }
         }
       } catch (error) {
@@ -323,7 +340,7 @@ export function createCreatorWebBudgetService({ store, adapters, mode, clientId 
       const terminal = await store.finish(ownerId, reserved.operationId, { status, reason, observedBudgetMinor,
         ...(observedFingerprint ? { observedFingerprint } : {}) });
       if (leaseAttempted && terminal.status === status && status !== "SIMULATED") {
-        try { await adapters.finishLease(reserved.operationId, status); } catch { /* The policy lease remains locked on ambiguous delivery. */ }
+        try { await deliverHandoff?.(reserved.operationId); } catch { /* The durable worker retries only this exact terminal handoff. */ }
       }
       return result(terminal);
     },

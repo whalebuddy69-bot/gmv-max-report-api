@@ -10,6 +10,7 @@ import type { createCreatorWebCapAdapters } from "../services/creatorWebBudget.a
 import type { createCreatorAutoBudgetService } from "../services/creatorAutoBudget.service";
 import type { createCreatorContinuousAutoBudgetService } from "../services/creatorContinuousAutoBudget.service";
 import type { CreatorBudgetRecoveryRequest, CreatorBudgetRecoveryRecord } from "../services/creatorBudgetRecovery.store";
+import type { CreatorLineHealth } from "../services/creatorLineHealth.service";
 import { allowsScheduledCreatorAuto, EXTRA_CREATOR_BUDGET_SCOPE_IDS, isExtraCreatorBudgetScope, isVerifiedRoomCreator, LIVE_ROOM_SPEND_TREND,
   type ExtraCreatorBudgetScope } from "../services/creatorBudgetScope";
 
@@ -31,12 +32,13 @@ export type ScopedCreatorBudgetServices = Partial<Record<ExtraCreatorBudgetScope
   recoverUnknown?: (ownerId: number, request: CreatorBudgetRecoveryRequest, recheck: () => Promise<boolean>) => Promise<CreatorBudgetRecoveryRecord>;
   activeLegacy?: () => Promise<boolean> }>>;
 
-export function createCreatorWebBudgetRouter({ viewerIds, operatorIds, service, capEditor, autoService, continuousAutoService, autoDiagnostics, extraScopes = {}, extraConfigured = () => true, now = Date.now }: {
+export function createCreatorWebBudgetRouter({ viewerIds, operatorIds, service, capEditor, autoService, continuousAutoService, autoDiagnostics, lineHealth, extraScopes = {}, extraConfigured = () => true, now = Date.now }: {
   viewerIds: () => string | undefined; operatorIds: () => string | undefined;
   capEditor?: ReturnType<typeof createCreatorWebCapAdapters>; extraConfigured?: (clientId: ExtraCreatorBudgetScope) => boolean;
   extraScopes?: ScopedCreatorBudgetServices; autoService?: AutoService;
   continuousAutoService?: ReturnType<typeof createCreatorContinuousAutoBudgetService>;
   autoDiagnostics?: (ownerId: number) => Promise<unknown>;
+  lineHealth?: () => Promise<CreatorLineHealth>;
   service: BudgetService; now?: () => number;
 }) {
   const router = Router({ caseSensitive: true, strict: true });
@@ -114,6 +116,12 @@ export function createCreatorWebBudgetRouter({ viewerIds, operatorIds, service, 
     return scoped.service;
   }
   router.get(scopedPaths("/status"), get, handle((req, id) => serviceFor(req).status(canOperate(id))));
+  router.get("/line-health", get, onlyOperator, handle(async (req, id) => {
+    if (!lineHealth) throw new WebBudgetError("LINE_HEALTH_UNAVAILABLE", 503, "ยังตรวจสถานะ LINE ไม่ได้");
+    const health = await lineHealth();
+    if (!await recheck(req, id)) throw new WebBudgetError("BUDGET_OPERATOR_DENIED", 403, "สิทธิ์ตรวจสถานะ LINE เปลี่ยนแล้ว");
+    return health;
+  }));
   router.post("/bubpa_shop189/recover-unknown", onlyOperator, onlyJson, json, handle(async (req, id) => {
     const value: unknown = req.body;
     if (!fields(value, ["recoveryId", "oldOperationId", "oldCampaignId", "newCampaignId", "acknowledgedUnknown"]) ||

@@ -4,6 +4,7 @@ import {
 } from "./creatorWebBudget.service";
 import { PPAN_CAMPAIGN_ACTION_FENCE_SQL, PPAN_CAMPAIGN_BUDGET_LOCK_SQL, PPAN_CAMPAIGN_OPERATIONS } from "./creatorCampaignActions.store";
 import type { CreatorBudgetScope } from "./creatorBudgetScope";
+import { CREATOR_BUDGET_HANDOFF_SCHEMA_SQL, CREATOR_BUDGET_HANDOFF_TABLE } from "./creatorBudgetHandoff.store";
 import { CREATOR_BUDGET_RECOVERY_CLIENT, creatorBudgetRecoveryCandidateAllowedSql,
   creatorBudgetRecoveryQuarantinedWriterSql, ensureCreatorBudgetRecoveryWriterSchema } from "./creatorBudgetRecovery.store";
 
@@ -111,6 +112,8 @@ function operation(row: Record<string, unknown>, expectedClientId: CreatorWebBud
       clientDailyCapMinor: safeInteger(row.client_daily_cap_minor, WEB_BUDGET_MAX_MINOR), readAt: timestamp(row.cap_read_at), locked: false },
     fingerprint: row.fingerprint, expiresAt: timestamp(row.expires_at), status: row.status as WebBudgetRecord["status"],
     observedBudgetMinor: row.observed_budget_minor === null ? null : safeInteger(row.observed_budget_minor, WEB_BUDGET_MAX_MINOR),
+    ...(["INTENT","PENDING","ACKED"].includes(String(row.lease_handoff_phase)) ?
+      { leaseHandoff: row.lease_handoff_phase as WebBudgetRecord["leaseHandoff"] } : {}),
     ...(typeof row.observed_fingerprint === "string" ? { observedFingerprint: row.observed_fingerprint } : {}) };
 }
 export function createCreatorWebBudgetStore(database: CreatorWebBudgetDatabase, clientId: CreatorWebBudgetLedgerClient = "punpan_020"): WebBudgetStore & { ensureSchema(): Promise<void> } {
@@ -124,7 +127,9 @@ export function createCreatorWebBudgetStore(database: CreatorWebBudgetDatabase, 
     return exists[0].present && rows(await runner.query(PPAN_CAMPAIGN_ACTION_FENCE_SQL)).length > 0;
   }
   function selectOwned(runner: QueryRunner, ownerId: number, operationId: string) {
-    return runner.query(`SELECT * FROM ${table} WHERE client_id=$3 AND owner_id=$1 AND operation_id=$2`, [ownerId, operationId, clientId]);
+    return runner.query(`SELECT w.*,h.phase AS lease_handoff_phase FROM ${table} w
+      LEFT JOIN ${CREATOR_BUDGET_HANDOFF_TABLE} h ON h.client_id=w.client_id AND h.operation_id=w.operation_id AND h.owner_id=w.owner_id
+      WHERE w.client_id=$3 AND w.owner_id=$1 AND w.operation_id=$2`, [ownerId, operationId, clientId]);
   }
   async function run<T>(work: (runner: QueryRunner) => Promise<T>, allowCollision = false): Promise<T | null> {
     const runner = database.createQueryRunner();
@@ -147,6 +152,7 @@ export function createCreatorWebBudgetStore(database: CreatorWebBudgetDatabase, 
   return {
     async ensureSchema() { await run(async runner => {
       await runner.query(schemaSql(scope));
+      await runner.query(CREATOR_BUDGET_HANDOFF_SCHEMA_SQL);
       if (clientId === CREATOR_BUDGET_RECOVERY_CLIENT) await ensureCreatorBudgetRecoveryWriterSchema(runner);
     }); },
     async create(value) {
@@ -195,13 +201,38 @@ export function createCreatorWebBudgetStore(database: CreatorWebBudgetDatabase, 
         return matched.length === 1 ? operation(matched[0], clientId) : null;
       }, true);
     },
+    async markLeaseAttempted(ownerId, operationId, cancellationCampaignId) {
+      return await run(async runner => {
+        const found = rows(await runner.query(`SELECT * FROM ${table}
+          WHERE client_id=$3 AND owner_id=$1 AND operation_id=$2 AND mode='live' AND status='PROCESSING'
+          AND expires_at>clock_timestamp() FOR UPDATE`,[ownerId,operationId,clientId]));
+        if (found.length !== 1) return false;
+        const row = found[0];
+        if (cancellationCampaignId !== undefined && (clientId !== CREATOR_BUDGET_RECOVERY_CLIENT ||
+          cancellationCampaignId !== row.campaign_id)) return false;
+        const inserted = rows(await runner.query(`INSERT INTO ${CREATOR_BUDGET_HANDOFF_TABLE}
+          (client_id,operation_id,owner_id,policy_revision,cancellation_campaign_id)
+          VALUES($1,$2,$3,$4,$5) ON CONFLICT(client_id,operation_id) DO NOTHING RETURNING operation_id`,
+        [clientId,operationId,ownerId,row.policy_revision,cancellationCampaignId ?? null]));
+        return inserted.length === 1;
+      }) === true;
+    },
     async finish(ownerId, operationId, value) {
       const completed = await run(async runner => {
         const matched = rows(await runner.query(`UPDATE ${table}
           SET status=$3, observed_budget_minor=$4, reason=$5, observed_fingerprint=$7, updated_at=clock_timestamp()
           WHERE client_id=$6 AND owner_id=$1 AND operation_id=$2 AND status='PROCESSING' RETURNING *`,
         [ownerId, operationId, value.status, value.observedBudgetMinor, value.reason, clientId, value.observedFingerprint ?? null]));
-        if (matched.length === 1) return operation(matched[0], clientId);
+        if (matched.length === 1) {
+          if (value.status !== "SIMULATED") await runner.query(`UPDATE ${CREATOR_BUDGET_HANDOFF_TABLE}
+            SET phase='PENDING',outcome=$4,next_attempt_at=clock_timestamp(),updated_at=clock_timestamp()
+            WHERE client_id=$1 AND operation_id=$2 AND owner_id=$3 AND phase='INTENT' AND outcome IS NULL`,
+          [clientId,operationId,ownerId,value.status]);
+          // The terminal financial result and its handoff become durable in one COMMIT.
+          const found = rows(await selectOwned(runner,ownerId,operationId));
+          if (found.length !== 1) throw new Error("Ledger terminal handoff unavailable");
+          return operation(found[0], clientId);
+        }
         const found = rows(await selectOwned(runner, ownerId, operationId));
         if (found.length !== 1 || found[0].status === "PROCESSING" || found[0].status === "PREPARED") throw new Error("Ledger record not terminal");
         return operation(found[0], clientId);

@@ -52,10 +52,15 @@ function fixture(mode: "shadow" | "live" = "live", evidence: ContinuousEvidence 
       if (nextReservedSpend !== undefined) { context = { ...context, spendMinor: nextReservedSpend }; nextReservedSpend = undefined; }
       return pending;
     }),
+    markLeaseAttempted: vi.fn(async (owner,id) => {
+      const row = getOp(owner,id);
+      if (!row || row.status !== "PROCESSING" || row.leaseHandoff) return false;
+      records.set(id,{...row,leaseHandoff:"INTENT"}); return true;
+    }),
     finish: vi.fn(async (owner, id, result) => {
       const row = getOp(owner, id);
       if (!row) throw new Error("operation missing");
-      const settled = { ...row, ...result };
+      const settled: WebBudgetRecord = { ...row, ...result, ...(row.leaseHandoff ? {leaseHandoff:"PENDING"} : {}) };
       records.set(id, settled);
       return settled;
     }),
@@ -115,6 +120,7 @@ function fixture(mode: "shadow" | "live" = "live", evidence: ContinuousEvidence 
       readScheduledLiveContext: vi.fn(async () => context) } : {}),
     acquireLease: vi.fn(async operationId => ({ ...policy, locked: true, operationId, expiresAt: ts(clock + 60_000) })),
     finishLease: vi.fn(async (operationId, outcome) => { if (outcome === "APPLIED_VERIFIED") lineOutbox.add(operationId); }),
+    cancelNotSent: vi.fn(async () => undefined),
     dispatch,
   };
   const discover = vi.fn<() => Promise<string | null>>(async () => CAMPAIGN);
@@ -122,11 +128,18 @@ function fixture(mode: "shadow" | "live" = "live", evidence: ContinuousEvidence 
   const observeCheckHealth = vi.fn(async (_tick: unknown) => {});
   const legacyBusy = vi.fn(async () => false);
   const now = () => new Date(clock);
-  const writer = createCreatorWebBudgetService({ clientId, store: ledger, adapters, mode: () => "live", now });
+  const deliverHandoff = async (id: string) => {
+    const row = records.get(id)!;
+    if (row.leaseHandoff !== "PENDING") return;
+    if (row.status === "NOT_SENT") await adapters.cancelNotSent!(id,row.cap.revision,row.cap.writeCampaignId);
+    else if (row.status !== "SIMULATED" && row.status !== "PREPARED" && row.status !== "PROCESSING") await adapters.finishLease(id,row.status);
+    records.set(id,{...row,leaseHandoff:"ACKED"});
+  };
+  const writer = createCreatorWebBudgetService({ clientId, store: ledger, adapters, mode: () => "live", now,deliverHandoff });
   const service = createCreatorContinuousAutoBudgetService({ clientId, mode: () => mode, discover, adapters, sessions, writer,
     ledger, recheckOwner: async (owner, authorizedAt) => owner === OWNER && authorizedAt === session?.authorizedAt,
     legacyBusy, evidenceMode: () => evidence, ...(scheduled ? { scheduledLive: () => mode === "live" } : {}), observeTick: observe, observeCheckHealth, now });
-  return { service, sessions, discover, dispatch, ledger, adapters, legacyBusy, writes, lineOutbox, observe, observeCheckHealth, readContext: () => context,
+  return { service, sessions, discover, dispatch, ledger, adapters, legacyBusy, writes, lineOutbox, observe, observeCheckHealth, records,deliverHandoff, readContext: () => context,
     armWaiting: () => service.arm(OWNER, { ...CONFIRM, expectedLiveSessionId: null, evidenceMode: LIVE_ROOM_SPEND_TREND }, async () => true),
     armDetecting: (room: string | null, allowExhaustedRecovery?: true) => service.arm(OWNER, { ...CONFIRM, expectedLiveSessionId: room,
       evidenceMode: LIVE_ROOM_SPEND_TREND, autoDetectLive: true, ...(allowExhaustedRecovery ? { allowExhaustedRecovery } : {}) }, async () => true),
@@ -145,6 +158,56 @@ function fixture(mode: "shadow" | "live" = "live", evidence: ContinuousEvidence 
 }
 
 describe("Ppan continuous budget automation", () => {
+  it("does not clear a new NOT_SENT pending operation before durable tombstone acknowledgement, even after Stop",async()=>{
+    const f=fixture();await f.arm();
+    f.dispatch.mockResolvedValueOnce({outcome:"NOT_SENT"});
+    vi.mocked(f.adapters.cancelNotSent!).mockRejectedValueOnce(new Error("lost cancellation response"));
+    await f.service.tick();
+    const pending=await f.sessions.getLatest();
+    expect(pending?.operationId).toEqual(expect.any(String));
+    const id=pending!.operationId!;
+    expect(f.records.get(id)).toMatchObject({status:"NOT_SENT",leaseHandoff:"PENDING"});
+    await f.service.tick();expect((await f.sessions.getLatest())?.operationId).toBe(id);
+    await f.service.stop(OWNER,pending!.sessionId);
+    await f.deliverHandoff(id);await f.service.tick();
+    expect(await f.sessions.getLatest()).toMatchObject({status:"STOPPED",operationId:null,lastOutcome:"NOT_SENT"});
+    expect(f.dispatch).toHaveBeenCalledTimes(1);expect(f.adapters.acquireLease).toHaveBeenCalledTimes(1);
+    expect(f.adapters.finishLease).not.toHaveBeenCalled();
+  });
+
+  it("settles a pre-lease failure normally without manufacturing a handoff",async()=>{
+    const f=fixture();await f.arm();
+    vi.mocked(f.ledger.markLeaseAttempted).mockResolvedValueOnce(false);await f.service.tick();
+    expect(await f.sessions.getLatest()).toMatchObject({status:"STOPPED",operationId:null,lastOutcome:"NOT_SENT"});
+    expect([...f.records.values()][0].leaseHandoff).toBeUndefined();
+    expect(f.adapters.acquireLease).not.toHaveBeenCalled();expect(f.adapters.cancelNotSent).not.toHaveBeenCalled();
+    expect(f.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("waits for verified-result handoff independently of an operator Stop and never reactivates it",async()=>{
+    const f=fixture();await f.arm();
+    vi.mocked(f.adapters.finishLease).mockRejectedValueOnce(new Error("LINE bridge unreachable"));
+    await f.service.tick();const pending=(await f.sessions.getLatest())!,id=pending.operationId!;
+    expect(f.records.get(id)).toMatchObject({status:"APPLIED_VERIFIED",leaseHandoff:"PENDING"});
+    await f.service.stop(OWNER,pending.sessionId);await f.service.tick();
+    expect((await f.sessions.getLatest())?.operationId).toBe(id);
+    expect(f.adapters.finishLease).toHaveBeenCalledTimes(1);
+    await f.deliverHandoff(id);await f.service.tick();
+    expect(await f.sessions.getLatest()).toMatchObject({status:"STOPPED",stopReason:"OPERATOR_STOPPED",operationId:null,
+      lastOutcome:"APPLIED_VERIFIED",baselineBudgetMinor:780_000});
+    expect(f.writes).toEqual([780_000]);expect(f.dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reinterpret or clear UNKNOWN after its control-plane handoff is acknowledged",async()=>{
+    const f=fixture();await f.arm();f.dispatch.mockResolvedValueOnce({outcome:"OUTCOME_UNKNOWN"});
+    await f.service.tick();const pending=await f.sessions.getLatest();
+    expect(pending).toMatchObject({status:"BLOCKED",lastOutcome:"OUTCOME_UNKNOWN",operationId:expect.any(String)});
+    expect(f.records.get(pending!.operationId!)?.leaseHandoff).toBe("ACKED");
+    await f.service.tick();await f.service.tick();
+    expect(await f.sessions.getLatest()).toEqual(pending);expect(f.dispatch).toHaveBeenCalledTimes(1);
+    expect(f.adapters.cancelNotSent).not.toHaveBeenCalled();
+  });
+
   it("reports failed data checks independently of normal pre-LIVE, inactive and budget-ceiling holds", async () => {
     const f = fixture("live", LIVE_ROOM_SPEND_TREND, "myushop4", true, true);
     f.refresh(0, { liveSessionId: null, liveDeliveryState: "UNKNOWN", deliveryVerified: false });

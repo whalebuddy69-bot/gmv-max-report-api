@@ -6,7 +6,7 @@ import { configuredCreatorScheduledAutoLive, configuredCreatorWebBudgetMode, con
 import { createCreatorVerifiedLiveRoomReader } from "./creatorVerifiedLiveRoom.service";
 import { roundedCreatorAutoTarget, type CreatorAutoBudgetRounding } from "./creatorAutoBudgetMoney";
 import type { CreatorBudgetRecoveryLeaseRequest, CreatorBudgetRecoveryReceipt } from "./creatorBudgetRecovery.store";
-import { WEB_BUDGET_MAX_MINOR, WebBudgetError, type WEB_BUDGET_PROVIDER_FAILURE_CODES, type WebBudgetAdapters, type WebBudgetContext, type WebBudgetPreArmContext, type WebBudgetRoomEvidence,
+import { WEB_BUDGET_MAX_MINOR, WebBudgetError, type WEB_BUDGET_PROVIDER_FAILURE_CODES, type WEB_BUDGET_PRE_SEND_FAILURE_CODES, type WebBudgetAdapters, type WebBudgetContext, type WebBudgetPreArmContext, type WebBudgetRoomEvidence,
   type WebBudgetSource } from "./creatorWebBudget.service";
 
 const POLICY_ORIGIN = "https://whale-buddy-ads-control-plane.onrender.com/internal/automation";
@@ -105,7 +105,7 @@ function createPolicyRequest({ fetchImpl, env, clientId }: { fetchImpl: typeof f
   const fixedPath = creatorBudgetPolicyPath(clientId);
   if (!fixedPath) unverified();
   const url = POLICY_ORIGIN + fixedPath;
-  return async function policyRequest(path: "" | "/lease" | "/finish" | "/cap" | "/check-failure-alert" | "/recover-unknown" | `/line-result/${string}`, body?: Data) {
+  return async function policyRequest(path: "" | "/lease" | "/finish" | "/cancel-not-sent" | "/cap" | "/check-failure-alert" | "/recover-unknown" | `/line-result/${string}`, body?: Data) {
     const key = env.CREATOR_WEB_POLICY_BRIDGE_KEY;
     if (!key || !/^[A-Za-z0-9_-]{43,100}$/.test(key) ||
       [env.CREATOR_READ_BRIDGE_KEY, env.CREATOR_BUDGET_TEST_KEY, env.INTERNAL_API_KEY, env.JWT_SECRET].includes(key)) unverified();
@@ -419,6 +419,14 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
       if (raw.schemaVersion !== 1 || raw.operationId !== operationId || raw.outcome !== outcome ||
         raw.locked !== (outcome === "OUTCOME_UNKNOWN")) unverified();
     },
+    async cancelNotSent(operationId, revision, campaignId) {
+      if (!UUID.test(operationId) || !positive(revision) || (campaignId !== undefined &&
+        (clientId !== "bubpa_shop189" || !ID.test(campaignId)))) unverified();
+      const raw = await policyRequest("/cancel-not-sent", { operationId, revision, providerNotSent: true,
+        ...(campaignId !== undefined ? { campaignId } : {}) });
+      if (Object.keys(raw).length !== 6 || raw.schemaVersion !== 1 || raw.clientId !== clientId || raw.operationId !== operationId ||
+        raw.status !== "NOT_SENT" || raw.acquireCancelled !== true || typeof raw.locked !== "boolean") unverified();
+    },
     async readContext(expectedCampaignId, source) {
       if (env.CREATOR_READ_ENABLED !== "true" || !ID.test(expectedCampaignId)) unverified();
       const { sample: _, ...result } = await context(expectedCampaignId, await token(), source);
@@ -426,7 +434,7 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
     },
     async dispatch(input) {
       let attempted = false;
-      let failureCode: typeof WEB_BUDGET_PROVIDER_FAILURE_CODES[number] = "PROVIDER_POST_TRANSPORT_UNKNOWN";
+      let failureCode: typeof WEB_BUDGET_PROVIDER_FAILURE_CODES[number] | typeof WEB_BUDGET_PRE_SEND_FAILURE_CODES[number] = "PRE_SEND_INPUT_UNVERIFIED";
       let providerStatus: number | undefined, providerCode: number | undefined, providerRequestId: string | undefined;
       try {
         const roomTrend = input.evidenceMode === LIVE_ROOM_SPEND_TREND;
@@ -446,11 +454,17 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
           !allowedAuthority || !ID.test(input.campaignId) ||
           !positive(input.expectedBudgetMinor) || !positive(input.targetBudgetMinor) || input.expectedBudgetMinor === input.targetBudgetMinor ||
           !positive(input.campaignCapMinor) || !positive(input.clientDailyCapMinor) || input.targetBudgetMinor > input.campaignCapMinor ||
-          !/^[a-f0-9]{64}$/.test(input.fingerprint) || !validIso(input.notAfter)) unverified();
+          !/^[a-f0-9]{64}$/.test(input.fingerprint) || !validIso(input.notAfter)) {
+          if (configuredCreatorWebBudgetMode(env, clientId) !== "live" || !allowedAuthority) failureCode = "PRE_SEND_AUTHORITY_CHANGED";
+          else if (positive(input.targetBudgetMinor) && positive(input.campaignCapMinor) && input.targetBudgetMinor > input.campaignCapMinor) failureCode = "PRE_SEND_CAP_REACHED";
+          unverified();
+        }
+        failureCode = "PRE_SEND_CONTEXT_UNAVAILABLE";
         const accessToken = await token();
         const latest = await context(input.campaignId, accessToken, input.evidenceMode === undefined ? input.source : undefined,
           roomTrend, undefined, input.autoDetectLive);
         const before = latest.sample;
+        failureCode = "PRE_SEND_RECHECK_FAILED";
         if (await input.canSend(latest) !== true) unverified();
         const at = now();
         if ((input.evidenceMode === "spend-trend" && !configuredCreatorSpendTrendLive(env, clientId)) || bangkokDay(at) !== input.reportingDate || latest.reportingDate !== input.reportingDate ||
@@ -460,8 +474,25 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
           Date.parse(input.notAfter) - at.getTime() < 10_000 || !fresh(latest.observedAt, at.getTime(), 25_000) ||
           before.budgetMinor !== input.expectedBudgetMinor || before.fingerprint !== input.fingerprint ||
           !["DISABLED", "UNKNOWN"].includes(before.native) || input.targetBudgetMinor <= latest.spendMinor ||
-          BigInt(input.targetBudgetMinor) + BigInt(latest.aggregateSpendMinor - latest.spendMinor) > BigInt(input.clientDailyCapMinor)) unverified();
+          BigInt(input.targetBudgetMinor) + BigInt(latest.aggregateSpendMinor - latest.spendMinor) > BigInt(input.clientDailyCapMinor)) {
+          // Classify only an already-rejected guard. Do not change the guard,
+          // retry a POST, expose values, or pretend a delegated signal check
+          // establishes why the owner's authority was unavailable.
+          if (input.evidenceMode === "spend-trend" && !configuredCreatorSpendTrendLive(env, clientId)) failureCode = "PRE_SEND_AUTHORITY_CHANGED";
+          else if (bangkokDay(at) !== input.reportingDate || latest.reportingDate !== input.reportingDate) failureCode = "PRE_SEND_REPORTING_DAY_CHANGED";
+          else if (roomTrend && !configuredCreatorScheduledAutoLive(env, clientId)) failureCode = "PRE_SEND_AUTHORITY_CHANGED";
+          else if (roomTrend && (latest.deliveryVerified !== true || latest.liveDeliveryState !== "LIVE" || !latest.liveSessionId ||
+            !validIso(latest.liveSessionStartedAt) || (input.autoDetectLive === true && !nonnegative(latest.roomSpendMinor)))) failureCode = "PRE_SEND_LIVE_UNVERIFIED";
+          else if (Date.parse(input.notAfter) - at.getTime() < 10_000) failureCode = "PRE_SEND_DEADLINE_EXPIRED";
+          else if (!fresh(latest.observedAt, at.getTime(), 25_000)) failureCode = "PRE_SEND_CONTEXT_STALE";
+          else if (before.budgetMinor !== input.expectedBudgetMinor || before.fingerprint !== input.fingerprint) failureCode = "PRE_SEND_BASELINE_CHANGED";
+          else if (!["DISABLED", "UNKNOWN"].includes(before.native)) failureCode = "PRE_SEND_NATIVE_AUTO_CONFLICT";
+          else if (input.targetBudgetMinor <= latest.spendMinor) failureCode = "PRE_SEND_TARGET_ALREADY_SPENT";
+          else failureCode = "PRE_SEND_CAP_REACHED";
+          unverified();
+        }
         // Exactly one provider POST, with only the proven budget field. Never retry.
+        failureCode = "PROVIDER_POST_TRANSPORT_UNKNOWN";
         attempted = true;
         const r = await fetchImpl(TIKTOK + UPDATE, { method: "POST", redirect: "error", signal: AbortSignal.timeout(8000),
           headers: { "Access-Token": accessToken, Accept: "application/json", "Content-Type": "application/json" },
@@ -471,8 +502,10 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
         const result = await json(r);
         if (typeof result.code === "number" && Number.isSafeInteger(result.code)) providerCode = result.code;
         const requestId = result.request_id ?? result.log_id;
+        const secrets = [accessToken, env.CREATOR_WEB_POLICY_BRIDGE_KEY, env.CREATOR_READ_BRIDGE_KEY,
+          env.CREATOR_BUDGET_TEST_KEY, env.INTERNAL_API_KEY, env.JWT_SECRET].filter((value): value is string => typeof value === "string" && value.length > 0);
         if (typeof requestId === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(requestId) &&
-          !requestId.includes(accessToken) && !accessToken.includes(requestId)) providerRequestId = requestId;
+          !secrets.some(secret => requestId.includes(secret) || secret.includes(requestId))) providerRequestId = requestId;
         // An HTTP or nonzero provider response is not a documented no-write
         // guarantee for this Creator endpoint. Preserve the fence after any
         // ambiguous POST instead of trusting an immediately stale readback.
@@ -484,7 +517,7 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
           (data.advertiser_id !== undefined && data.advertiser_id !== binding.advertiserId)) unverified();
         // Only GET readbacks may retry. Preserve the single POST, exact target,
         // scope, settings and stable two-sample proof; allow bounded convergence.
-        const maximumPairs = clientId === "bubpa_shop189" ? 3 : 1;
+        const maximumPairs = 3;
         const readDeadline = Math.min(Date.parse(input.notAfter), now().getTime() + 20_000);
         for (let pair = 0; pair < maximumPairs; pair++) {
           if (pair > 0) {
@@ -493,10 +526,10 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
           }
           failureCode = "READBACK_UNAVAILABLE";
           try {
-            const deadline = clientId === "bubpa_shop189" ? readDeadline : undefined;
+            const deadline = readDeadline;
             const first = await sample(input.campaignId, accessToken, { strictIdentity: roomTrend, deadline });
             const second = await sample(input.campaignId, accessToken, { strictIdentity: roomTrend, deadline });
-            if (deadline !== undefined && now().getTime() >= deadline) unverified();
+            if (now().getTime() >= deadline) unverified();
             if (first.unchanged !== before.unchanged || second.unchanged !== before.unchanged) { failureCode = "READBACK_SETTINGS_CHANGED"; break; }
             if (first.budgetMinor !== input.targetBudgetMinor || second.budgetMinor !== input.targetBudgetMinor) {
               failureCode = "READBACK_BUDGET_NOT_CONVERGED"; continue;
@@ -507,12 +540,12 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
         }
         unverified();
       } catch {
-        if (attempted && clientId === "bubpa_shop189") {
+        if (attempted) {
           console.warn("Creator budget outcome requires verification", { clientId, campaignId: input.campaignId,
             failureCode, providerStatus, providerCode, providerRequestId });
           return { outcome: "OUTCOME_UNKNOWN", failureCode };
         }
-        return { outcome: attempted ? "OUTCOME_UNKNOWN" : "NOT_SENT" };
+        return { outcome: "NOT_SENT", failureCode };
       }
     },
   };

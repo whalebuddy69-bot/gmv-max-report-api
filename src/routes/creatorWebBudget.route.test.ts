@@ -9,7 +9,8 @@ vi.mock("../services/auth.service", async importOriginal => ({
 }));
 import { AuthError } from "../services/auth.service";
 import { createCreatorWebBudgetService, WebBudgetError } from "../services/creatorWebBudget.service";
-import type { CreatorBudgetScope } from "../services/creatorBudgetScope";
+import { EXTRA_CREATOR_BUDGET_SCOPE_IDS, type CreatorBudgetScope } from "../services/creatorBudgetScope";
+import { creatorLineHealthSchema } from "../services/creatorLineHealth.service";
 import type { CreatorBudgetRecoveryRecord, CreatorBudgetRecoveryRequest } from "../services/creatorBudgetRecovery.store";
 import { CREATOR_WEB_BUDGET_ORIGIN, createCreatorWebBudgetRouter } from "./creatorWebBudget.route";
 
@@ -34,7 +35,7 @@ afterEach(async () => {
 });
 
 async function start({ viewerIds = "27,42", operatorIds = "27", extraCapConfigured = true, withContinuous = false, withSrihiwContinuous = false,
-  withVerifiedContinuous = false, withBubpaRecovery = false } = {}) {
+  withVerifiedContinuous = false, withBubpaRecovery = false, withLineHealth = false } = {}) {
   const service: ReturnType<typeof createCreatorWebBudgetService> = {
     status: vi.fn(async operator => ({ clientId: "punpan_020", mode: operator ? "dry-run" : "disabled", cap: null, canPrepare: false, capEditAllowed: false })),
     prepare: vi.fn(async (_id, value) => ({ operationId: ID, mode: "dry-run", campaignId: value.expectedCampaignId,
@@ -104,10 +105,16 @@ async function start({ viewerIds = "27,42", operatorIds = "27", extraCapConfigur
       status: "QUARANTINED", historicalOutcome: "OUTCOME_UNKNOWN", initialEvidence: { privateDetail: PRIVATE_ERROR },
       finalEvidence: null, receipt: null, stagedAt: "2026-06-09T04:00:00.000Z", quarantinedAt: "2026-06-09T04:01:00.000Z" } as unknown as CreatorBudgetRecoveryRecord;
   });
+  const lineHealth = vi.fn(async () => creatorLineHealthSchema.parse({ schemaVersion: 1, checkedAt: "2026-11-27T12:00:00.000Z",
+    quota: { state: "EXHAUSTED", limit: 200, used: 200, checkedAt: "2026-11-27T12:00:00.000Z", errorCode: null },
+    worker: { lastStartedAt: null, lastCompletedAt: null, inProgress: false, lastErrorCode: null },
+    deliveries: { pending: 0, unconfirmed: 2, expired: 0, reserved: 1, lastAcceptedAt: null },
+    clients: ["punpan_020", ...EXTRA_CREATOR_BUDGET_SCOPE_IDS].map(clientId => ({ clientId, recipientReady: true, pending: 0, unconfirmed: 0, lastErrorCode: null })) }));
   app.use("/automation/budget", createCreatorWebBudgetRouter({ viewerIds: () => viewerIds, operatorIds: () => operatorIds, service,
     autoService, capEditor, extraConfigured: () => extraCapConfigured,
     continuousAutoService: withContinuous ? continuous : undefined,
     autoDiagnostics: diagnostics,
+    lineHealth: withLineHealth ? lineHealth : undefined,
     extraScopes: { srihiw: { service: srihiwService, continuousAutoService: withSrihiwContinuous ? sriAuto : undefined }, nnshop5719: nn,
       ashopbytheta: { ...ashop, continuousAutoService: withVerifiedContinuous ? shopRoom : undefined },
       ...(withVerifiedContinuous ? { myushop4: { service: mockScoped("myushop4").service, continuousAutoService: myuRoom },
@@ -122,10 +129,33 @@ async function start({ viewerIds = "27,42", operatorIds = "27", extraCapConfigur
   const base = `http://127.0.0.1:${port}/automation/budget`;
   const post = (route: string, body = JSON.stringify(PREPARE), headers = HEADERS) => fetch(base + route, { method: "POST", headers, body });
   return { service, srihiwService, autoService, base, post, capEditor, nn, ashop, continuous, sriAuto, diagnostics, shopRoom, myuRoom, bubpaRoom, koolRoom, boomService, boomRoom,
-    bubpaService, recoverUnknown, setOperatorIds: (value: string) => { operatorIds = value; } };
+    bubpaService, recoverUnknown, lineHealth, setOperatorIds: (value: string) => { operatorIds = value; } };
 }
 
 describe("Automation web budget HTTP boundary", () => {
+  it("exposes LINE health only as a private fixed-scope operator GET and never an ad command", async () => {
+    const h = await start({ withLineHealth: true });
+    expect((await fetch(h.base + "/line-health")).status).toBe(401);
+    expect((await fetch(h.base + "/line-health", { headers: { Authorization: "Bearer report-admin" } })).status).toBe(403);
+    expect((await fetch(h.base + "/line-health?token=private", { headers: HEADERS })).status).toBe(400);
+    const result = await fetch(h.base + "/line-health", { headers: HEADERS });
+    expect(result.status).toBe(200);
+    expect(result.headers.get("cache-control")).toBe("no-store");
+    expect(await result.json()).toMatchObject({ schemaVersion: 1, quota: { state: "EXHAUSTED", limit: 200, used: 200 } });
+    expect(h.lineHealth).toHaveBeenCalledTimes(1);
+    expect((await h.post("/line-health", "{}")).status).toBe(404);
+    expect(h.service.confirm).not.toHaveBeenCalled(); expect(h.service.prepare).not.toHaveBeenCalled();
+    expect(h.autoService.arm).not.toHaveBeenCalled(); expect(h.capEditor.update).not.toHaveBeenCalled();
+  });
+
+  it("does not return retained LINE health after the operator is revoked during the read", async () => {
+    const h = await start({ withLineHealth: true });
+    h.lineHealth.mockImplementationOnce(async () => { h.setOperatorIds(""); return { quota: { state: "EXHAUSTED" } } as never; });
+    const result = await fetch(h.base + "/line-health", { headers: HEADERS });
+    expect(result.status).toBe(403);
+    expect(JSON.stringify(await result.json())).not.toContain("EXHAUSTED");
+  });
+
   it("never routes new Creator arm calls to legacy or spend-trend authority", async () => {
     const h = await start({ withContinuous: true, withVerifiedContinuous: true });
     const base = { expectedCampaignId: PREPARE.expectedCampaignId, expectedBudgetMinor: PREPARE.expectedBudgetMinor, expectedPolicyRevision: 2 };

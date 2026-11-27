@@ -27,10 +27,16 @@ function harness(initialMode: WebBudgetMode = "dry-run", clientId: CreatorBudget
       rows.set(id, { ...row, status: "PROCESSING" }); trace.push("reserve");
       return { ...row, status: "PROCESSING" };
     },
+    markLeaseAttempted: vi.fn(async (owner, id) => {
+      const row = rows.get(id);
+      if (!row || row.ownerId !== owner || row.status !== "PROCESSING" || row.leaseHandoff) return false;
+      rows.set(id,{...row,leaseHandoff:"INTENT"}); return true;
+    }),
     async finish(owner, id, value) {
       const row = rows.get(id);
       if (!row || row.ownerId !== owner || row.status !== "PROCESSING") throw new Error("not reserved");
-      const done = { ...row, status: value.status, observedBudgetMinor: value.observedBudgetMinor };
+      const done: WebBudgetRecord = { ...row, status: value.status, observedBudgetMinor: value.observedBudgetMinor,
+        ...(row.leaseHandoff ? {leaseHandoff:"PENDING"} : {}) };
       rows.set(id, done); trace.push("finish"); return done;
     },
   };
@@ -46,17 +52,69 @@ function harness(initialMode: WebBudgetMode = "dry-run", clientId: CreatorBudget
       return await input.canSend({ ...context, observedAt: iso() }) ? { outcome: "APPLIED_VERIFIED", observedBudgetMinor: input.targetBudgetMinor } : { outcome: "NOT_SENT" };
     }),
     finishLease: vi.fn<WebBudgetAdapters["finishLease"]>(async () => { trace.push("release"); }),
+    cancelNotSent: vi.fn<NonNullable<WebBudgetAdapters["cancelNotSent"]>>(async () => { trace.push("cancel"); }),
   };
-  const service = createCreatorWebBudgetService({ store, adapters, clientId, mode: () => mode, now: () => new Date(at) });
+  const deliverHandoff = async (id: string) => {
+    const row = rows.get(id)!;
+    if (row.leaseHandoff !== "PENDING") return;
+    if (row.status === "NOT_SENT") await adapters.cancelNotSent(id,row.cap.revision,row.cap.writeCampaignId);
+    else if (row.status !== "SIMULATED" && row.status !== "PREPARED" && row.status !== "PROCESSING") await adapters.finishLease(id,row.status);
+    rows.set(id,{...row,leaseHandoff:"ACKED"});
+  };
+  const service = createCreatorWebBudgetService({ store, adapters, clientId, mode: () => mode, now: () => new Date(at),deliverHandoff });
   const confirm = (operationId: string, owner = OWNER, recheck = async () => true) =>
     service.confirm(owner, { operationId, nativeAutoOff: true, noConcurrentChanges: true }, recheck);
-  return { rows, trace, store, service, adapters, confirm, setMode: (value: WebBudgetMode) => { mode = value; },
+  return { rows, trace, store, service, adapters, confirm, deliverHandoff, setMode: (value: WebBudgetMode) => { mode = value; },
     setCap: (value: Partial<typeof cap>) => { cap = { ...cap, ...value }; },
     setContext: (value: Partial<typeof context>) => { context = { ...context, ...value }; },
     move: (ms: number) => { at += ms; } };
 }
 
 describe("Creator web budget workflow", () => {
+  it.each(["PRE_SEND_RECHECK_FAILED","PRE_SEND_BASELINE_CHANGED","private raw response"])("stores only a safe pre-send diagnostic without changing NOT_SENT: %s",async failureCode=>{
+    const h=harness("live"),p=await h.service.prepare(OWNER,PREPARE),finish=vi.spyOn(h.store,"finish");
+    h.adapters.dispatch.mockResolvedValueOnce({outcome:"NOT_SENT",failureCode:failureCode as never});
+    expect(await h.confirm(p.operationId)).toMatchObject({status:"NOT_SENT",observedBudgetMinor:null});
+    expect(finish).toHaveBeenCalledWith(OWNER,p.operationId,expect.objectContaining({status:"NOT_SENT",
+      reason:failureCode.startsWith("PRE_SEND_")?failureCode:"NOT_SENT"}));
+    expect(h.adapters.dispatch).toHaveBeenCalledTimes(1);expect(h.adapters.finishLease).not.toHaveBeenCalled();
+    expect(h.adapters.cancelNotSent).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["false","throw"])("never requests a remote lease if durable lease-intent persistence returns %s",async failure=>{
+    const h=harness("live"),p=await h.service.prepare(OWNER,PREPARE);
+    if(failure==="false")vi.mocked(h.store.markLeaseAttempted).mockResolvedValueOnce(false);
+    else vi.mocked(h.store.markLeaseAttempted).mockRejectedValueOnce(new Error("private database diagnostics"));
+    expect(await h.confirm(p.operationId)).toMatchObject({status:"NOT_SENT"});
+    expect(h.rows.get(p.operationId)?.leaseHandoff).toBeUndefined();
+    expect(h.adapters.acquireLease).not.toHaveBeenCalled();expect(h.adapters.dispatch).not.toHaveBeenCalled();
+    expect(h.adapters.cancelNotSent).not.toHaveBeenCalled();expect(h.adapters.finishLease).not.toHaveBeenCalled();
+  });
+
+  it("retains a durable cancellation after a lost lease response, with no replay on confirmation or mode-off retry",async()=>{
+    const h=harness("live"),p=await h.service.prepare(OWNER,PREPARE);
+    h.adapters.acquireLease.mockRejectedValueOnce(new Error("lost remote acquisition response"));
+    h.adapters.cancelNotSent.mockRejectedValueOnce(new Error("remote unavailable"));
+    expect(await h.confirm(p.operationId)).toMatchObject({status:"NOT_SENT"});
+    expect(h.rows.get(p.operationId)?.leaseHandoff).toBe("PENDING");
+    expect(await h.confirm(p.operationId)).toMatchObject({status:"NOT_SENT"});
+    h.setMode("disabled");await h.deliverHandoff(p.operationId);
+    expect(h.rows.get(p.operationId)?.leaseHandoff).toBe("ACKED");
+    expect(h.adapters.acquireLease).toHaveBeenCalledTimes(1);expect(h.adapters.dispatch).not.toHaveBeenCalled();
+    expect(h.adapters.cancelNotSent.mock.calls).toEqual([[p.operationId,3,undefined],[p.operationId,3,undefined]]);
+    expect(h.adapters.finishLease).not.toHaveBeenCalled();
+  });
+
+  it("keeps verified manual financial proof unchanged while its terminal handoff retries",async()=>{
+    const h=harness("live"),p=await h.service.prepare(OWNER,PREPARE);
+    h.adapters.finishLease.mockRejectedValueOnce(new Error("bridge unavailable"));
+    expect(await h.confirm(p.operationId)).toEqual({operationId:p.operationId,status:"APPLIED_VERIFIED",observedBudgetMinor:TARGET});
+    expect(h.rows.get(p.operationId)?.leaseHandoff).toBe("PENDING");
+    h.setMode("disabled");await h.deliverHandoff(p.operationId);
+    expect(h.rows.get(p.operationId)).toMatchObject({leaseHandoff:"ACKED",status:"APPLIED_VERIFIED",observedBudgetMinor:TARGET});
+    expect(h.adapters.dispatch).toHaveBeenCalledTimes(1);expect(h.adapters.acquireLease).toHaveBeenCalledTimes(1);
+  });
+
   it("shows only the cap in read mode, with no prepare or dispatch in the default-disabled mode", async () => {
     const h = harness("disabled");
     expect(await h.service.status(true)).toMatchObject({ mode: "disabled", cap: { revision: 3 }, canPrepare: false });
@@ -295,6 +353,6 @@ describe("Creator audited successor campaign authority", () => {
       locked: true, operationId, expiresAt: "2026-06-09T04:01:00.000Z" }));
     expect(await h.confirm(p.operationId)).toMatchObject({ status: "NOT_SENT" });
     expect(h.adapters.dispatch).not.toHaveBeenCalled();
-    expect(h.adapters.finishLease).toHaveBeenCalledWith(p.operationId, "NOT_SENT");
+    expect(h.adapters.cancelNotSent).toHaveBeenCalledWith(p.operationId, 3, CAMPAIGN);
   });
 });

@@ -417,10 +417,13 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, adapt
     }
     if (op.status === "APPLIED_VERIFIED" && op.observedBudgetMinor === op.targetBudgetMinor && op.observedFingerprint) {
       // Repeat only the idempotent LINE bridge handoff on a lost response, never the TikTok POST.
-      await adapters.finishLease(id, "APPLIED_VERIFIED");
+      if (op.leaseHandoff && op.leaseHandoff !== "ACKED") return;
+      if (!op.leaseHandoff) await adapters.finishLease(id, "APPLIED_VERIFIED"); // unchanged legacy reconciliation
       await sessions.settleVerified(row, id, { budgetMinor: op.observedBudgetMinor, fingerprint: op.observedFingerprint });
     } else if (op.status === "NOT_SENT" ||
       (op.status === "PREPARED" && instant(op.expiresAt) <= now().getTime())) {
+      // A pre-lease failure has no handoff. A newly durable cancellation must be acknowledged first.
+      if (op.leaseHandoff && op.leaseHandoff !== "ACKED") return;
       await sessions.settleNotSent(row, id);
     } else if (op.status === "OUTCOME_UNKNOWN" || op.status === "APPLIED_VERIFIED" || op.status === "PROVIDER_REJECTED" ||
       (op.status === "PROCESSING" && instant(op.expiresAt) + 30_000 <= now().getTime())) {
