@@ -68,6 +68,7 @@ describe("Ppan continuous Auto session", () => {
         bubpa_shop189: "creator_bubpa_cauto_auto_budget_sessions", koolkool888: "creator_kool_cauto_auto_budget_sessions",
         boomkan: "creator_boom_cauto_auto_budget_sessions",
         luckyandrich59: "creator_lucky_cauto_auto_budget_sessions",
+        allmars77: "creator_allmars_cauto_auto_budget_sessions",
         nnshop5719: "creator_nn_cauto_auto_budget_sessions" }[id];
       await expect(h.db.query(`UPDATE ${table} SET evidence_mode='spend-trend', live_session_id=NULL,
         native_auto_off_attested=false,no_concurrent_changes_attested=false WHERE session_id=$1`, [row.sessionId])).rejects.toMatchObject({ code: "23514" });

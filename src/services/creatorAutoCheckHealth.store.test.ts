@@ -11,10 +11,12 @@ const sessionTables = {
   myushop4: "creator_myu_cauto_auto_budget_sessions", bubpa_shop189: "creator_bubpa_cauto_auto_budget_sessions",
   koolkool888: "creator_kool_cauto_auto_budget_sessions", boomkan: "creator_boom_cauto_auto_budget_sessions",
   luckyandrich59: "creator_lucky_cauto_auto_budget_sessions",
+  allmars77: "creator_allmars_cauto_auto_budget_sessions",
 } as const;
 const oldScopes = [P, S, "nnshop5719", "ashopbytheta", "myushop4", "bubpa_shop189", "koolkool888"] as const;
 const previousScopes = [...oldScopes, "boomkan"] as const;
-const allScopes = [...previousScopes, "luckyandrich59"] as const;
+const publishedV3Scopes = [...previousScopes, "luckyandrich59"] as const;
+const allScopes = [...publishedV3Scopes, "allmars77"] as const;
 // The exact published seven-scope schema, with the original generated CHECK
 // names. Do not derive it from the new schema under test.
 const LEGACY_SCHEMA = `
@@ -52,11 +54,29 @@ CREATE TABLE creator_auto_check_incidents (
 CREATE INDEX creator_auto_check_incidents_pending ON creator_auto_check_incidents
   (client_id,session_id,detected_at,incident_id) WHERE accepted_at IS NULL;
 `;
+// Literal published nine-scope v3; never derive a migration fixture from v4.
+const PUBLISHED_V3_SCHEMA = `
+CREATE TABLE creator_auto_check_health (
+  client_id text PRIMARY KEY CONSTRAINT creator_auto_check_health_scope_v3 CHECK (client_id IN ('punpan_020','srihiw','nnshop5719','ashopbytheta','myushop4','bubpa_shop189','koolkool888','boomkan','luckyandrich59')),
+  session_id uuid NOT NULL, checked_at timestamptz NOT NULL,
+  consecutive integer NOT NULL CHECK (consecutive BETWEEN 0 AND 10), failed_since timestamptz,
+  CHECK ((consecutive=0)=(failed_since IS NULL)), CHECK (failed_since IS NULL OR failed_since<=checked_at)
+);
+CREATE TABLE creator_auto_check_incidents (
+  incident_id uuid PRIMARY KEY,
+  client_id text NOT NULL CONSTRAINT creator_auto_check_incidents_scope_v3 CHECK (client_id IN ('punpan_020','srihiw','nnshop5719','ashopbytheta','myushop4','bubpa_shop189','koolkool888','boomkan','luckyandrich59')),
+  session_id uuid NOT NULL, failed_since timestamptz NOT NULL, detected_at timestamptz NOT NULL, accepted_at timestamptz,
+  UNIQUE (client_id,session_id,failed_since), CHECK (detected_at>=failed_since),
+  CHECK (accepted_at IS NULL OR accepted_at>=detected_at)
+);
+CREATE INDEX creator_auto_check_incidents_pending ON creator_auto_check_incidents
+  (client_id,session_id,detected_at,incident_id) WHERE accepted_at IS NULL;
+`;
 const MS = 60_000;
 const dbs: PGlite[] = [];
 afterEach(async () => { for (const db of dbs.splice(0)) await db.close(); });
 
-async function fixture({ legacy = false, published }: { legacy?: boolean; published?: 7 | 8 } = {}) {
+async function fixture({ legacy = false, published }: { legacy?: boolean; published?: 7 | 8 | 9 } = {}) {
   const db = new PGlite(); dbs.push(db);
   const statements: string[] = [];
   const database = { createQueryRunner: () => ({ connect: async () => undefined, release: async () => undefined,
@@ -73,6 +93,7 @@ async function fixture({ legacy = false, published }: { legacy?: boolean; publis
   const store = createCreatorAutoCheckHealthStore(database);
   if (legacy || published === 7) await db.exec(LEGACY_SCHEMA);
   else if (published === 8) await db.exec(PREVIOUS_SCHEMA);
+  else if (published === 9) await db.exec(PUBLISHED_V3_SCHEMA);
   else await store.ensureSchema();
   const activate = async (scope: keyof typeof sessionTables = P, { persistent = true, status = "ACTIVE", authorizedAt = start - MS }: {
     persistent?: boolean; status?: string; authorizedAt?: number;
@@ -102,7 +123,7 @@ async function fixture({ legacy = false, published }: { legacy?: boolean; publis
 }
 
 describe("durable Creator Auto check failures", () => {
-  it("creates all nine exact scopes and retains distinct stable alert identities", async () => {
+  it("creates all ten exact scopes and retains distinct stable alert identities", async () => {
     const f = await fixture();
     await f.store.ensureSchema();
     const byScope = new Map<ContinuousCreatorBudgetScope, NonNullable<Awaited<ReturnType<typeof f.store.pending>>>>();
@@ -118,15 +139,15 @@ describe("durable Creator Auto check failures", () => {
       }
       byScope.set(scope, pending);
     }
-    expect(new Set([...byScope.values()].map(({ incidentId }) => incidentId)).size).toBe(9);
-    expect(await f.incidents()).toHaveLength(9);
+    expect(new Set([...byScope.values()].map(({ incidentId }) => incidentId)).size).toBe(10);
+    expect(await f.incidents()).toHaveLength(10);
     for (const [scope, pending] of byScope) expect(await f.store.markDelivered(scope, pending)).toBe(true);
     expect((await f.incidents()).every(row => row.accepted_at !== null)).toBe(true);
   }, 30_000);
 
-  it.each([7, 8] as const)("widens published %i-scope schema in place without changing streaks or accepted and pending retry identities", async published => {
+  it.each([7, 8, 9] as const)("widens published %i-scope schema in place without changing streaks or accepted and pending retry identities", async published => {
     const f = await fixture({ published });
-    const priorScopes = published === 7 ? oldScopes : previousScopes;
+    const priorScopes = published === 7 ? oldScopes : published === 8 ? previousScopes : publishedV3Scopes;
     const pending = new Map<ContinuousCreatorBudgetScope, NonNullable<Awaited<ReturnType<typeof f.store.pending>>>>();
     for (const [index, scope] of priorScopes.entries()) {
       const id = await f.activate(scope);
@@ -149,10 +170,11 @@ describe("durable Creator Auto check failures", () => {
     expect(await f.snapshot()).toEqual(before);
     expect(await f.checks()).toEqual(upgradedChecks);
     expect((await f.db.query("SELECT oid FROM pg_class WHERE relname='creator_auto_check_incidents_pending'")).rows).toEqual(indexBefore);
-    expect(upgradedChecks.filter(row => String(row.conname).endsWith("_scope_v3"))).toHaveLength(2);
-    expect(upgradedChecks.filter(row => !String(row.conname).endsWith("_scope_v3")))
+    expect(upgradedChecks.filter(row => String(row.conname).endsWith("_scope_v4"))).toHaveLength(2);
+    expect(upgradedChecks.filter(row => !String(row.conname).endsWith("_scope_v4")))
       .toEqual(oldChecks.filter(row => !["creator_auto_check_health_client_id_check", "creator_auto_check_incidents_client_id_check",
-        "creator_auto_check_health_scope_v2", "creator_auto_check_incidents_scope_v2"].includes(String(row.conname))));
+        "creator_auto_check_health_scope_v2", "creator_auto_check_incidents_scope_v2",
+        "creator_auto_check_health_scope_v3", "creator_auto_check_incidents_scope_v3"].includes(String(row.conname))));
     for (const [scope, alert] of pending) {
       const accepted = before.incidents.find(row => row.incident_id === alert.incidentId)?.accepted_at;
       expect(await f.store.pending(scope)).toEqual(accepted ? null : alert);
@@ -171,11 +193,11 @@ describe("durable Creator Auto check failures", () => {
     }
   }, 30_000);
 
-  it.each([7, 8] as const)("rolls back both tables when the second published %i-scope guard is unexpected", async published => {
+  it.each([7, 8, 9] as const)("rolls back both tables when the second published %i-scope guard is unexpected", async published => {
     const f = await fixture({ published }), s = await f.activate();
     await f.series(s);
     const pending = (await f.store.pending(P))!;
-    await f.db.exec(`ALTER TABLE creator_auto_check_incidents DROP CONSTRAINT ${published === 7 ? "creator_auto_check_incidents_client_id_check" : "creator_auto_check_incidents_scope_v2"};
+    await f.db.exec(`ALTER TABLE creator_auto_check_incidents DROP CONSTRAINT ${published === 7 ? "creator_auto_check_incidents_client_id_check" : published === 8 ? "creator_auto_check_incidents_scope_v2" : "creator_auto_check_incidents_scope_v3"};
       ALTER TABLE creator_auto_check_incidents ADD CONSTRAINT unfamiliar_scope CHECK (client_id IN ('punpan_020','srihiw'));`);
     const before = await f.snapshot(), checksBefore = await f.checks();
     await expect(f.store.ensureSchema()).rejects.toThrow("CREATOR_AUTO_CHECK_HEALTH_UNAVAILABLE");
@@ -183,14 +205,14 @@ describe("durable Creator Auto check failures", () => {
     expect(await f.snapshot()).toEqual(before);
     expect(await f.checks()).toEqual(checksBefore);
     expect(await f.store.pending(P)).toEqual(pending);
-    const nextScope = published === 7 ? "boomkan" : "luckyandrich59", next = await f.activate(nextScope);
+    const nextScope = published === 7 ? "boomkan" : published === 8 ? "luckyandrich59" : "allmars77", next = await f.activate(nextScope);
     await expect(f.store.record(nextScope, f.event(next, f.start))).rejects.toThrow("CREATOR_AUTO_CHECK_HEALTH_UNAVAILABLE");
     expect(await f.state(nextScope)).toBeUndefined();
   });
 
   it("does not accept a correct current guard that masks an additional client-ID restriction", async () => {
     const f = await fixture();
-    await f.db.exec("ALTER TABLE creator_auto_check_health ADD CONSTRAINT unexpected_exclusion CHECK (client_id <> 'luckyandrich59') NOT VALID");
+    await f.db.exec("ALTER TABLE creator_auto_check_health ADD CONSTRAINT unexpected_exclusion CHECK (client_id <> 'allmars77') NOT VALID");
     const before = await f.checks();
     await expect(f.store.ensureSchema()).rejects.toThrow("CREATOR_AUTO_CHECK_HEALTH_UNAVAILABLE");
     expect(await f.checks()).toEqual(before);
@@ -198,19 +220,19 @@ describe("durable Creator Auto check failures", () => {
 
   it("rejects tampered versioned guards and preserves the original transaction state", async () => {
     const f = await fixture();
-    await f.db.exec(`ALTER TABLE creator_auto_check_incidents DROP CONSTRAINT creator_auto_check_incidents_scope_v3;
-      ALTER TABLE creator_auto_check_incidents ADD CONSTRAINT creator_auto_check_incidents_scope_v3 CHECK (client_id <> 'other');`);
+    await f.db.exec(`ALTER TABLE creator_auto_check_incidents DROP CONSTRAINT creator_auto_check_incidents_scope_v4;
+      ALTER TABLE creator_auto_check_incidents ADD CONSTRAINT creator_auto_check_incidents_scope_v4 CHECK (client_id <> 'other');`);
     const before = await f.checks();
     await expect(f.store.ensureSchema()).rejects.toThrow("CREATOR_AUTO_CHECK_HEALTH_UNAVAILABLE");
     expect(await f.checks()).toEqual(before);
   });
 
-  it("rejects a hidden cross-column v2 restriction and rolls back the first v3 table upgrade", async () => {
-    const f = await fixture({ published: 8 }), s = await f.activate("boomkan");
+  it.each([8, 9] as const)("rejects a hidden cross-column published %i restriction and rolls back the first v4 table upgrade", async published => {
+    const f = await fixture({ published }), s = await f.activate("boomkan");
     await f.series(s, f.start, 10, "boomkan");
     const pending = await f.store.pending("boomkan");
     await f.db.exec(`ALTER TABLE creator_auto_check_incidents ADD CONSTRAINT hidden_scope_restriction
-      CHECK (client_id <> 'luckyandrich59' OR accepted_at IS NULL) NOT VALID`);
+      CHECK (client_id <> 'allmars77' OR accepted_at IS NULL) NOT VALID`);
     const data = await f.snapshot(), checks = await f.checks();
     await expect(f.store.ensureSchema()).rejects.toThrow("CREATOR_AUTO_CHECK_HEALTH_UNAVAILABLE");
     expect(await f.snapshot()).toEqual(data); expect(await f.checks()).toEqual(checks);
@@ -218,24 +240,25 @@ describe("durable Creator Auto check failures", () => {
     expect(f.statements.at(-1)).toBe("COMMIT"); // read-only pending did not mutate or recreate the incident
   });
 
-  it.each(["renamed", "unvalidated", "wrong-version-expression"] as const)("rejects a published v2 guard that is %s", async scenario => {
-    const f = await fixture({ published: 8 });
-    if (scenario === "renamed") await f.db.exec(`ALTER TABLE creator_auto_check_health
-      RENAME CONSTRAINT creator_auto_check_health_scope_v2 TO unfamiliar_scope`);
-    else {
-      const scopes = scenario === "wrong-version-expression" ? allScopes : previousScopes;
-      await f.db.exec(`ALTER TABLE creator_auto_check_health DROP CONSTRAINT creator_auto_check_health_scope_v2;
-        ALTER TABLE creator_auto_check_health ADD CONSTRAINT creator_auto_check_health_scope_v2
-          CHECK(client_id IN (${scopes.map(scope => `'${scope}'`).join(",")})) ${scenario === "unvalidated" ? "NOT VALID" : ""}`);
-    }
-    const checks = await f.checks();
-    await expect(f.store.ensureSchema()).rejects.toThrow("CREATOR_AUTO_CHECK_HEALTH_UNAVAILABLE");
-    expect(f.statements.at(-1)).toBe("ROLLBACK"); expect(await f.checks()).toEqual(checks);
+  describe.each([8, 9] as const)("published %i scope validation", published => {
+    it.each(["renamed", "unvalidated", "wrong-version-expression"] as const)("rejects a guard that is %s", async scenario => {
+      const f = await fixture({ published }), name = `creator_auto_check_health_scope_v${published === 8 ? 2 : 3}`;
+      if (scenario === "renamed") await f.db.exec(`ALTER TABLE creator_auto_check_health RENAME CONSTRAINT ${name} TO unfamiliar_scope`);
+      else {
+        const scopes = scenario === "wrong-version-expression" ? allScopes : published === 8 ? previousScopes : publishedV3Scopes;
+        await f.db.exec(`ALTER TABLE creator_auto_check_health DROP CONSTRAINT ${name};
+          ALTER TABLE creator_auto_check_health ADD CONSTRAINT ${name}
+            CHECK(client_id IN (${scopes.map(scope => `'${scope}'`).join(",")})) ${scenario === "unvalidated" ? "NOT VALID" : ""}`);
+      }
+      const checks = await f.checks();
+      await expect(f.store.ensureSchema()).rejects.toThrow("CREATOR_AUTO_CHECK_HEALTH_UNAVAILABLE");
+      expect(f.statements.at(-1)).toBe("ROLLBACK"); expect(await f.checks()).toEqual(checks);
+    });
   });
 
-  it("does not let a correct v3 guard hide a versioned non-scope CHECK", async () => {
+  it("does not let a correct v4 guard hide a versioned non-scope CHECK", async () => {
     const f = await fixture();
-    await f.db.exec(`ALTER TABLE creator_auto_check_health ADD CONSTRAINT creator_auto_check_health_scope_v2 CHECK(consecutive>=0)`);
+    await f.db.exec(`ALTER TABLE creator_auto_check_health ADD CONSTRAINT creator_auto_check_health_scope_v3 CHECK(consecutive>=0)`);
     const checks = await f.checks();
     await expect(f.store.ensureSchema()).rejects.toThrow("CREATOR_AUTO_CHECK_HEALTH_UNAVAILABLE");
     expect(await f.checks()).toEqual(checks);

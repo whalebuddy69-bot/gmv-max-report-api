@@ -1,6 +1,6 @@
 import { CREATOR_BINDING, type CreatorMonitoringBinding } from "./creatorRead.service";
 
-const MAX_EXTRAS = 8;
+const MAX_EXTRAS = 9;
 const MAX_RAW_LENGTH = 4_096;
 const SAFE_CLIENT_ID = /^[a-z][a-z0-9_-]{1,39}$/;
 const TIKTOK_ID = /^[1-9]\d{5,30}$/;

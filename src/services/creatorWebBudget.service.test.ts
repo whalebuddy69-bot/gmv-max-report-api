@@ -244,7 +244,7 @@ describe("Creator verified LIVE whole-baht Auto writer", () => {
     return h;
   }
 
-  it.each(["koolkool888", "boomkan", "luckyandrich59"] as const)("sends only the exact approved ceiling proof for %s to the lease and strict room writer", async clientId => {
+  it.each(["koolkool888", "boomkan", "luckyandrich59", "allmars77"] as const)("sends only the exact approved ceiling proof for %s to the lease and strict room writer", async clientId => {
     const h = ready(clientId), row = await h.service.prepare(OWNER, op, "auto");
     h.adapters.dispatch.mockResolvedValueOnce({ outcome: "APPLIED_VERIFIED", observedBudgetMinor: CEILING_TARGET, observedFingerprint: "b".repeat(64) });
     expect(await h.service.confirm(OWNER, { operationId: row.operationId, ...live }, async () => true, async () => true, "ceil-baht"))
@@ -255,11 +255,23 @@ describe("Creator verified LIVE whole-baht Auto writer", () => {
       autoRounding: "ceil-baht", expectedBudgetMinor: BASE, targetBudgetMinor: CEILING_TARGET }));
   });
 
-  it.each([597_196, 597_197, 597_201])("does not reserve or lease a malformed rounded target %s", async targetBudgetMinor => {
-    const h = ready(), row = await h.service.prepare(OWNER, { ...op, targetBudgetMinor }, "auto");
+  it.each((["koolkool888","allmars77"] as const).flatMap(clientId=>[597_196,597_197,597_201].map(targetBudgetMinor=>({clientId,targetBudgetMinor}))))(
+    "does not reserve or lease a malformed rounded target $targetBudgetMinor for $clientId", async ({clientId,targetBudgetMinor}) => {
+    const h = ready(clientId), row = await h.service.prepare(OWNER, { ...op, targetBudgetMinor }, "auto");
     await expect(h.service.confirm(OWNER, { operationId: row.operationId, ...live }, async () => true, async () => true, "ceil-baht"))
       .rejects.toMatchObject({ code: "BUDGET_INPUT_INVALID" });
     expect(h.trace).toHaveLength(0);
+  });
+
+  it("uses only the explicit Allmars77 policy ceiling, never a default cap or another account's authority",async()=>{
+    const h=harness("live","allmars77");
+    h.setCap({campaignCapMinor:300_000,clientDailyCapMinor:300_000});
+    h.setContext({budgetMinor:30_000,spendMinor:24_000,aggregateSpendMinor:24_000});
+    await expect(h.service.prepare(OWNER,{expectedCampaignId:CAMPAIGN,expectedBudgetMinor:30_000,targetBudgetMinor:300_001}))
+      .rejects.toMatchObject({code:"BUDGET_CAP_EXCEEDED"});
+    const row=await h.service.prepare(OWNER,{expectedCampaignId:CAMPAIGN,expectedBudgetMinor:30_000,targetBudgetMinor:36_000});
+    expect(row.cap).toMatchObject({campaignCapMinor:300_000,clientDailyCapMinor:300_000});
+    expect(h.adapters.acquireLease).not.toHaveBeenCalled();expect(h.adapters.dispatch).not.toHaveBeenCalled();
   });
 
   it("does not use rounded authority for manual or legacy non-room paths", async () => {

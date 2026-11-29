@@ -5,13 +5,65 @@ import type { WebBudgetOutcome } from "./creatorWebBudget.service";
 
 export const CREATOR_BUDGET_HANDOFF_TABLE = "creator_budget_terminal_handoffs";
 export type CreatorBudgetHandoffPhase = "INTENT" | "PENDING" | "ACKED";
+const PUBLISHED_SCOPES = ["punpan_020","srihiw","nnshop5719","ashopbytheta","myushop4","bubpa_shop189","koolkool888","boomkan","luckyandrich59"];
+const HANDOFF_SCOPES = [...PUBLISHED_SCOPES,"allmars77"];
+const SCOPE_CHECK = HANDOFF_SCOPES.map(value=>`'${value}'`).join(",");
+const scopeExpression = (values: string[]) => `(client_id = ANY (ARRAY[${values.map(value=>`'${value}'::text`).join(", ")}]))`;
+const SCOPE_NAME = "creator_budget_terminal_handoffs_scope_v2";
+// The original table has a second client-ID CHECK protecting recovered Bubpa cancellations.
+// Widen only the exact published scope guard, preserving that cross-column safety guard.
+const SCOPE_UPGRADE = `
+DO $creator_budget_handoff_scopes$
+DECLARE
+  relation regclass := '${CREATOR_BUDGET_HANDOFF_TABLE}'::regclass;
+  scope_checks name[];
+  observed_expression text;
+  observed_valid boolean;
+  cancellation_expression text;
+  cancellation_valid boolean;
+  hidden_version_present boolean;
+  already_current boolean;
+BEGIN
+  FOR pass IN 1..2 LOOP
+    SELECT array_agg(c.conname ORDER BY c.conname) INTO scope_checks
+      FROM pg_constraint c JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
+      WHERE c.conrelid=relation AND c.contype='c' AND a.attname='client_id' AND NOT a.attisdropped
+        AND c.conname<>'creator_budget_terminal_handoffs_check';
+    SELECT pg_get_expr(conbin,conrelid),convalidated INTO observed_expression,observed_valid
+      FROM pg_constraint WHERE conrelid=relation AND contype='c' AND conname=scope_checks[1];
+    SELECT pg_get_expr(conbin,conrelid),convalidated INTO cancellation_expression,cancellation_valid
+      FROM pg_constraint WHERE conrelid=relation AND contype='c'
+        AND conname='creator_budget_terminal_handoffs_check';
+    SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=relation
+      AND conname::text IN ('creator_budget_terminal_handoffs_client_id_check','${SCOPE_NAME}')
+      AND conname<>scope_checks[1]) INTO hidden_version_present;
+    already_current := cardinality(scope_checks)=1 AND scope_checks[1]::text='${SCOPE_NAME}' AND observed_valid
+      AND NOT hidden_version_present AND observed_expression=$current$${scopeExpression(HANDOFF_SCOPES)}$current$
+      AND cancellation_valid AND cancellation_expression=$cancellation$((cancellation_campaign_id IS NULL) OR ((client_id = 'bubpa_shop189'::text) AND (cancellation_campaign_id ~ '^[1-9][0-9]{5,30}$'::text)))$cancellation$;
+    IF already_current THEN EXIT; END IF;
+    IF pass=1 THEN LOCK TABLE ${CREATOR_BUDGET_HANDOFF_TABLE} IN ACCESS EXCLUSIVE MODE; END IF;
+  END LOOP;
+  IF already_current THEN RETURN; END IF;
+  IF cardinality(scope_checks) IS DISTINCT FROM 1 OR observed_valid IS DISTINCT FROM true OR hidden_version_present
+    OR scope_checks[1]::text IS DISTINCT FROM 'creator_budget_terminal_handoffs_client_id_check'
+    OR observed_expression IS DISTINCT FROM $published$${scopeExpression(PUBLISHED_SCOPES)}$published$
+    OR cancellation_valid IS DISTINCT FROM true
+    OR cancellation_expression IS DISTINCT FROM $cancellation$((cancellation_campaign_id IS NULL) OR ((client_id = 'bubpa_shop189'::text) AND (cancellation_campaign_id ~ '^[1-9][0-9]{5,30}$'::text)))$cancellation$ THEN
+    RAISE EXCEPTION 'Unrecognized Creator budget handoff scope constraints';
+  END IF;
+  ALTER TABLE ${CREATOR_BUDGET_HANDOFF_TABLE} ADD CONSTRAINT ${SCOPE_NAME} CHECK (client_id IN (${SCOPE_CHECK}));
+  ALTER TABLE ${CREATOR_BUDGET_HANDOFF_TABLE} DROP CONSTRAINT creator_budget_terminal_handoffs_client_id_check;
+END
+$creator_budget_handoff_scopes$;
+`;
 export const CREATOR_BUDGET_HANDOFF_SCHEMA_SQL = `
+SELECT pg_advisory_xact_lock(821903782, 2);
 CREATE TABLE IF NOT EXISTS ${CREATOR_BUDGET_HANDOFF_TABLE} (
-  client_id text NOT NULL CHECK (client_id IN ('punpan_020','srihiw','nnshop5719','ashopbytheta','myushop4','bubpa_shop189','koolkool888','boomkan','luckyandrich59')),
+  client_id text NOT NULL CONSTRAINT ${SCOPE_NAME} CHECK (client_id IN (${SCOPE_CHECK})),
   operation_id uuid NOT NULL,
   owner_id bigint NOT NULL CHECK (owner_id > 0),
   policy_revision bigint NOT NULL CHECK (policy_revision > 0),
-  cancellation_campaign_id text CHECK (cancellation_campaign_id IS NULL OR (client_id='bubpa_shop189' AND cancellation_campaign_id ~ '^[1-9][0-9]{5,30}$')),
+  cancellation_campaign_id text CONSTRAINT creator_budget_terminal_handoffs_check CHECK (cancellation_campaign_id IS NULL OR (client_id='bubpa_shop189' AND cancellation_campaign_id ~ '^[1-9][0-9]{5,30}$')),
   phase text NOT NULL DEFAULT 'INTENT' CHECK (phase IN ('INTENT','PENDING','ACKED')),
   outcome text CHECK (outcome IN ('NOT_SENT','PROVIDER_REJECTED','APPLIED_VERIFIED','OUTCOME_UNKNOWN')),
   attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 1000000),
@@ -29,6 +81,7 @@ CREATE TABLE IF NOT EXISTS ${CREATOR_BUDGET_HANDOFF_TABLE} (
 );
 CREATE INDEX IF NOT EXISTS creator_budget_terminal_handoffs_pending
   ON ${CREATOR_BUDGET_HANDOFF_TABLE}(client_id,next_attempt_at) WHERE phase='PENDING';
+${SCOPE_UPGRADE}
 `;
 
 export interface CreatorBudgetHandoff {

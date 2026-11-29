@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { EXTRA_CREATOR_BUDGET_SCOPE_IDS } from "./creatorBudgetScope";
 import { WebBudgetError } from "./creatorWebBudget.service";
 
 export const CREATOR_LINE_HEALTH_ERRORS = ["LINE_AUTH_ERROR", "LINE_PERMISSION_ERROR", "LINE_RATE_LIMITED",
@@ -9,7 +8,8 @@ export const CREATOR_LINE_HEALTH_ERRORS = ["LINE_AUTH_ERROR", "LINE_PERMISSION_E
 const instant = z.string().datetime({ offset: true }).refine(value => Number.isFinite(Date.parse(value)), "Expected a valid instant");
 const count = z.number().int().safe().nonnegative();
 const code = z.enum(CREATOR_LINE_HEALTH_ERRORS).nullable();
-const clientIds = ["punpan_020", ...EXTRA_CREATOR_BUDGET_SCOPE_IDS] as const;
+const baseClientIds = ["punpan_020", "srihiw", "nnshop5719", "ashopbytheta", "myushop4", "bubpa_shop189", "koolkool888", "boomkan", "luckyandrich59"] as const;
+const clientIds = [...baseClientIds, "allmars77"] as const;
 export const creatorLineHealthSchema = z.object({
   schemaVersion: z.literal(1), checkedAt: instant,
   quota: z.object({ state: z.enum(["AVAILABLE", "EXHAUSTED", "UNAVAILABLE", "UNLIMITED"]),
@@ -19,9 +19,13 @@ export const creatorLineHealthSchema = z.object({
   deliveries: z.object({ pending: count, unconfirmed: count, expired: count, reserved: count,
     lastAcceptedAt: instant.nullable() }).strict(),
   clients: z.array(z.object({ clientId: z.enum(clientIds), recipientReady: z.boolean(), pending: count,
-    unconfirmed: count, lastErrorCode: code }).strict()).length(clientIds.length),
-}).strict().refine(value => new Set(value.clients.map(client => client.clientId)).size === clientIds.length,
-  "Expected every exact Creator once").refine(value => {
+    unconfirmed: count, lastErrorCode: code }).strict()).min(baseClientIds.length).max(clientIds.length),
+}).strict().refine(value => {
+  // Rolling compatibility: the exact original nine are mandatory; only the
+  // reviewed Allmars77 scope may be added. Health does not grant ad authority.
+  const ids = new Set(value.clients.map(client => client.clientId));
+  return ids.size === value.clients.length && baseClientIds.every(id => ids.has(id));
+}, "Expected every existing Creator once and only the reviewed optional scope").refine(value => {
   const q = value.quota;
   if (q.state === "UNAVAILABLE") return q.errorCode !== null;
   if (q.checkedAt === null || q.used === null || q.errorCode !== null) return false;

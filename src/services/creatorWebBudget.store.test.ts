@@ -26,7 +26,7 @@ function proposal(mode: WebBudgetProposal["mode"] = "live", ownerId = 27): WebBu
 }
 
 describe("Postgres budget operation ledger", () => {
-  it.each(["boomkan", "luckyandrich59"] as const)("adds %s without changing or inheriting another Creator's unresolved write", async clientId => {
+  it.each(["boomkan", "luckyandrich59", "allmars77"] as const)("adds %s without changing or inheriting another Creator's unresolved write", async clientId => {
     const h = setup(), kool = createCreatorWebBudgetStore(h.database, "koolkool888");
     await h.store.ensureSchema(); await kool.ensureSchema();
     const old = proposal();

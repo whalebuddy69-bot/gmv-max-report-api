@@ -29,6 +29,7 @@ const SESSION_TABLE = Object.freeze({
   koolkool888: "creator_kool_cauto_auto_budget_sessions",
   boomkan: "creator_boom_cauto_auto_budget_sessions",
   luckyandrich59: "creator_lucky_cauto_auto_budget_sessions",
+  allmars77: "creator_allmars_cauto_auto_budget_sessions",
 } satisfies Record<ContinuousCreatorBudgetScope, string>);
 const OUTCOMES = new Set<CreatorAutoCheckOutcome>(["CHECK_FAILED", "CHECK_VERIFIED", "NORMAL_HOLD"]);
 const THRESHOLD = 10;
@@ -43,10 +44,11 @@ const SCOPE_CHECK = Object.keys(SESSION_TABLE).map(scope => `'${scope}'`).join("
 const scopeExpression = (scopes: string[]) => `(client_id = ANY (ARRAY[${scopes.map(scope => `'${scope}'::text`).join(", ")}]))`;
 const LEGACY_SCOPE_EXPRESSION = scopeExpression(["punpan_020", "srihiw", "nnshop5719", "ashopbytheta", "myushop4", "bubpa_shop189", "koolkool888"]);
 const PREVIOUS_SCOPE_EXPRESSION = scopeExpression(["punpan_020", "srihiw", "nnshop5719", "ashopbytheta", "myushop4", "bubpa_shop189", "koolkool888", "boomkan"]);
+const PUBLISHED_V3_SCOPE_EXPRESSION = scopeExpression(["punpan_020", "srihiw", "nnshop5719", "ashopbytheta", "myushop4", "bubpa_shop189", "koolkool888", "boomkan", "luckyandrich59"]);
 const CURRENT_SCOPE_EXPRESSION = scopeExpression(Object.keys(SESSION_TABLE));
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS ${STATE} (
-  client_id text PRIMARY KEY CONSTRAINT creator_auto_check_health_scope_v3 CHECK (client_id IN (${SCOPE_CHECK})),
+  client_id text PRIMARY KEY CONSTRAINT creator_auto_check_health_scope_v4 CHECK (client_id IN (${SCOPE_CHECK})),
   session_id uuid NOT NULL,
   checked_at timestamptz NOT NULL,
   consecutive integer NOT NULL CHECK (consecutive BETWEEN 0 AND ${THRESHOLD}),
@@ -56,7 +58,7 @@ CREATE TABLE IF NOT EXISTS ${STATE} (
 );
 CREATE TABLE IF NOT EXISTS ${INCIDENT} (
   incident_id uuid PRIMARY KEY,
-  client_id text NOT NULL CONSTRAINT creator_auto_check_incidents_scope_v3 CHECK (client_id IN (${SCOPE_CHECK})),
+  client_id text NOT NULL CONSTRAINT creator_auto_check_incidents_scope_v4 CHECK (client_id IN (${SCOPE_CHECK})),
   session_id uuid NOT NULL,
   failed_since timestamptz NOT NULL,
   detected_at timestamptz NOT NULL,
@@ -68,7 +70,7 @@ CREATE TABLE IF NOT EXISTS ${INCIDENT} (
 CREATE INDEX IF NOT EXISTS creator_auto_check_incidents_pending
   ON ${INCIDENT} (client_id, session_id, detected_at, incident_id) WHERE accepted_at IS NULL;
 `;
-// Widen only the published seven-Creator or versioned eight-Creator checks.
+// Widen only published seven-Creator or versioned eight-/nine-Creator checks.
 // Existing incidents, retry keys and streaks stay in place. All catalog arrays
 // remain inside PostgreSQL; no name[] value crosses the node-postgres boundary.
 const SCOPE_UPGRADE = `
@@ -80,6 +82,7 @@ DECLARE
   next_name text;
   legacy_name text;
   previous_name text;
+  published_v3_name text;
   observed_expression text;
   observed_valid boolean;
   hidden_version_present boolean;
@@ -88,19 +91,20 @@ DECLARE
 BEGIN
   FOREACH table_name IN ARRAY ARRAY['${STATE}','${INCIDENT}'] LOOP
     relation := table_name::regclass;
-    next_name := table_name || '_scope_v3';
+    next_name := table_name || '_scope_v4';
     previous_name := table_name || '_scope_v2';
+    published_v3_name := table_name || '_scope_v3';
     legacy_name := table_name || '_client_id_check';
     FOR pass IN 1..2 LOOP
       -- Include every client-ID CHECK, even an unvalidated or cross-column
-      -- restriction. A correct v3 CHECK must not hide another unknown guard.
+      -- restriction. A correct v4 CHECK must not hide another unknown guard.
       SELECT array_agg(c.conname ORDER BY c.conname) INTO scope_checks
         FROM pg_constraint c JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
         WHERE c.conrelid=relation AND c.contype='c' AND a.attname='client_id' AND NOT a.attisdropped;
       SELECT pg_get_expr(conbin,conrelid),convalidated INTO observed_expression,observed_valid
         FROM pg_constraint WHERE conrelid=relation AND contype='c' AND conname=scope_checks[1];
       SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=relation
-        AND conname::text IN (legacy_name,previous_name,next_name) AND conname<>scope_checks[1]) INTO hidden_version_present;
+        AND conname::text IN (legacy_name,previous_name,published_v3_name,next_name) AND conname<>scope_checks[1]) INTO hidden_version_present;
       already_current := cardinality(scope_checks)=1 AND scope_checks[1]::text=next_name AND observed_valid
         AND NOT hidden_version_present AND observed_expression=$current$${CURRENT_SCOPE_EXPRESSION}$current$;
       IF already_current THEN EXIT; END IF;
@@ -108,7 +112,8 @@ BEGIN
     END LOOP;
     IF already_current THEN CONTINUE; END IF;
     known_previous := (scope_checks[1]::text=legacy_name AND observed_expression=$legacy$${LEGACY_SCOPE_EXPRESSION}$legacy$)
-      OR (scope_checks[1]::text=previous_name AND observed_expression=$previous$${PREVIOUS_SCOPE_EXPRESSION}$previous$);
+      OR (scope_checks[1]::text=previous_name AND observed_expression=$previous$${PREVIOUS_SCOPE_EXPRESSION}$previous$)
+      OR (scope_checks[1]::text=published_v3_name AND observed_expression=$published_v3$${PUBLISHED_V3_SCOPE_EXPRESSION}$published_v3$);
     IF cardinality(scope_checks) IS DISTINCT FROM 1 OR observed_valid IS DISTINCT FROM true OR hidden_version_present
       OR known_previous IS DISTINCT FROM true THEN
       RAISE EXCEPTION 'Unrecognized Creator Auto health scope constraint';

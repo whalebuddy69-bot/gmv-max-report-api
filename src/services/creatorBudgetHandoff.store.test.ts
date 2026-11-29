@@ -25,6 +25,97 @@ function proposal():WebBudgetProposal{return {operationId:randomUUID(),ownerId:2
   cap:{revision:3,campaignCapMinor:200_000,clientDailyCapMinor:300_000,readAt:new Date().toISOString(),locked:false},
   fingerprint:"a".repeat(64),expiresAt:new Date(Date.now()+120_000).toISOString()};}
 const verified={status:"APPLIED_VERIFIED" as const,reason:"EXACT_PROVIDER_READBACK",observedBudgetMinor:150_000,observedFingerprint:"b".repeat(64)};
+// Literal Nov 27 production schema: never derive the upgrade fixture from the new schema.
+const PUBLISHED_NINE_SCHEMA=`
+CREATE TABLE creator_budget_terminal_handoffs (
+  client_id text NOT NULL CHECK (client_id IN ('punpan_020','srihiw','nnshop5719','ashopbytheta','myushop4','bubpa_shop189','koolkool888','boomkan','luckyandrich59')),
+  operation_id uuid NOT NULL,
+  owner_id bigint NOT NULL CHECK (owner_id > 0),
+  policy_revision bigint NOT NULL CHECK (policy_revision > 0),
+  cancellation_campaign_id text CHECK (cancellation_campaign_id IS NULL OR (client_id='bubpa_shop189' AND cancellation_campaign_id ~ '^[1-9][0-9]{5,30}$')),
+  phase text NOT NULL DEFAULT 'INTENT' CHECK (phase IN ('INTENT','PENDING','ACKED')),
+  outcome text CHECK (outcome IN ('NOT_SENT','PROVIDER_REJECTED','APPLIED_VERIFIED','OUTCOME_UNKNOWN')),
+  attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 1000000),
+  last_failure_code text CHECK (last_failure_code IN ('CONTROL_HANDOFF_UNAVAILABLE','CONTROL_HANDOFF_UNCONFIGURED')),
+  claim_id uuid, claimed_until timestamptz,
+  next_attempt_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(), updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  acknowledged_at timestamptz, PRIMARY KEY (client_id, operation_id),
+  CHECK ((phase='INTENT' AND outcome IS NULL) OR (phase IN ('PENDING','ACKED') AND outcome IS NOT NULL)),
+  CHECK ((claim_id IS NULL) = (claimed_until IS NULL)), CHECK ((phase='ACKED') = (acknowledged_at IS NOT NULL))
+);
+CREATE INDEX creator_budget_terminal_handoffs_pending ON creator_budget_terminal_handoffs(client_id,next_attempt_at) WHERE phase='PENDING';`;
+const publishedScopes=["punpan_020","srihiw","nnshop5719","ashopbytheta","myushop4","bubpa_shop189","koolkool888","boomkan","luckyandrich59"];
+const checks=(db:PGlite)=>db.query(`SELECT conname,pg_get_expr(conbin,conrelid) AS expression,convalidated
+  FROM pg_constraint WHERE conrelid='creator_budget_terminal_handoffs'::regclass AND contype='c' ORDER BY conname`).then(value=>value.rows);
+const snapshot=(db:PGlite)=>db.query(`SELECT to_jsonb(h) AS row FROM ${TABLE} h ORDER BY client_id,operation_id`).then(value=>value.rows);
+
+describe("published nine-to-ten handoff scope migration",()=>{
+  it("preserves every prior scope's exact intent, outcome, retry and claim history before adding Allmars77",async()=>{
+    const h=setup();await h.db.exec(PUBLISHED_NINE_SCHEMA);
+    for(const [index,scope]of publishedScopes.entries()){
+      const phase=index%3===0?"INTENT":index%3===1?"PENDING":"ACKED";
+      const outcome=phase==="INTENT"?null:["OUTCOME_UNKNOWN","APPLIED_VERIFIED","NOT_SENT","PROVIDER_REJECTED"][index%4];
+      await h.db.query(`INSERT INTO ${TABLE}(client_id,operation_id,owner_id,policy_revision,cancellation_campaign_id,
+        phase,outcome,attempts,last_failure_code,claim_id,claimed_until,next_attempt_at,created_at,updated_at,acknowledged_at)
+        VALUES($1,$2,27,3,$3,$4,$5,$6,$7,$8,$9,'2026-11-27T01:00:00Z','2026-11-27T00:00:00Z','2026-11-27T00:30:00Z',$10)`,
+      [scope,randomUUID(),scope==="bubpa_shop189"?"1882251852447906":null,phase,outcome,index,
+        phase==="PENDING"?"CONTROL_HANDOFF_UNAVAILABLE":null,phase==="PENDING"?randomUUID():null,
+        phase==="PENDING"?"2026-11-27T01:05:00Z":null,phase==="ACKED"?"2026-11-27T00:30:00Z":null]);
+    }
+    const before=await snapshot(h.db),oldChecks=await checks(h.db);
+    expect(oldChecks.find(row=>row.conname==="creator_budget_terminal_handoffs_check")).toEqual({
+      conname:"creator_budget_terminal_handoffs_check",convalidated:true,
+      expression:"((cancellation_campaign_id IS NULL) OR ((client_id = 'bubpa_shop189'::text) AND (cancellation_campaign_id ~ '^[1-9][0-9]{5,30}$'::text)))",
+    });
+    const indexBefore=(await h.db.query("SELECT oid FROM pg_class WHERE relname='creator_budget_terminal_handoffs_pending'")).rows;
+    await h.outbox.ensureSchema();await h.outbox.ensureSchema();
+    expect(await snapshot(h.db)).toEqual(before);
+    expect((await h.db.query("SELECT oid FROM pg_class WHERE relname='creator_budget_terminal_handoffs_pending'")).rows).toEqual(indexBefore);
+    const nextChecks=await checks(h.db);
+    expect(nextChecks.filter(row=>row.conname!=="creator_budget_terminal_handoffs_scope_v2"))
+      .toEqual(oldChecks.filter(row=>row.conname!=="creator_budget_terminal_handoffs_client_id_check"));
+    expect(nextChecks.find(row=>row.conname==="creator_budget_terminal_handoffs_scope_v2")?.expression).toContain("'allmars77'::text");
+    const writer=createCreatorWebBudgetStore(h.database,"allmars77"),row=proposal();await writer.ensureSchema();
+    expect(await writer.get(row.ownerId,row.operationId)).toBeNull();expect(await writer.hasFence()).toBe(false);
+    await writer.create(row);await writer.reserve(row.ownerId,row.operationId,"live");await writer.markLeaseAttempted(row.ownerId,row.operationId);
+    await writer.finish(row.ownerId,row.operationId,verified);
+    const item=await h.outbox.claim("allmars77",row.operationId);
+    expect(item).toMatchObject({clientId:"allmars77",operationId:row.operationId,outcome:"APPLIED_VERIFIED"});
+    expect(await h.outbox.claim("luckyandrich59",row.operationId)).toBeNull();
+    await expect(h.db.query(`UPDATE ${TABLE} SET cancellation_campaign_id='1882251852447906' WHERE client_id='allmars77'`)).rejects.toMatchObject({code:"23514"});
+    await h.outbox.acknowledge(item!);
+    expect((await snapshot(h.db)).filter(value=>(value.row as {client_id:string}).client_id!=="allmars77")).toEqual(before);
+  });
+
+  it.each(["renamed","wrong-predicate","unvalidated","spoofed-new-version","missing-cancellation","changed-cancellation","renamed-cancellation","unvalidated-cancellation"])(
+    "rejects a %s published guard and rolls back without changing audit history",async scenario=>{
+      const h=setup();await h.db.exec(PUBLISHED_NINE_SCHEMA);
+      await h.db.query(`INSERT INTO ${TABLE}(client_id,operation_id,owner_id,policy_revision,phase,outcome) VALUES('punpan_020',$1,27,3,'PENDING','OUTCOME_UNKNOWN')`,[randomUUID()]);
+      const legacy="creator_budget_terminal_handoffs_client_id_check",cancel="creator_budget_terminal_handoffs_check";
+      if(scenario==="renamed")await h.db.exec(`ALTER TABLE ${TABLE} RENAME CONSTRAINT ${legacy} TO unfamiliar_scope`);
+      else if(scenario==="spoofed-new-version")await h.db.exec(`ALTER TABLE ${TABLE} RENAME CONSTRAINT ${legacy} TO creator_budget_terminal_handoffs_scope_v2`);
+      else if(scenario==="missing-cancellation")await h.db.exec(`ALTER TABLE ${TABLE} DROP CONSTRAINT ${cancel}`);
+      else if(scenario==="changed-cancellation")await h.db.exec(`ALTER TABLE ${TABLE} DROP CONSTRAINT ${cancel}; ALTER TABLE ${TABLE} ADD CONSTRAINT ${cancel} CHECK(cancellation_campaign_id IS NULL OR client_id='punpan_020')`);
+      else if(scenario==="renamed-cancellation")await h.db.exec(`ALTER TABLE ${TABLE} RENAME CONSTRAINT ${cancel} TO creator_budget_terminal_handoffs_cancellation_campaign_id_check`);
+      else if(scenario==="unvalidated-cancellation")await h.db.exec(`ALTER TABLE ${TABLE} DROP CONSTRAINT ${cancel}; ALTER TABLE ${TABLE} ADD CONSTRAINT ${cancel}
+        CHECK(cancellation_campaign_id IS NULL OR(client_id='bubpa_shop189' AND cancellation_campaign_id ~ '^[1-9][0-9]{5,30}$')) NOT VALID`);
+      else await h.db.exec(`ALTER TABLE ${TABLE} DROP CONSTRAINT ${legacy}; ALTER TABLE ${TABLE} ADD CONSTRAINT ${legacy}
+        CHECK(${scenario==="wrong-predicate"?"client_id<>'unconfigured'":`client_id IN (${publishedScopes.map(scope=>`'${scope}'`).join(",")})`}) ${scenario==="unvalidated"?"NOT VALID":""}`);
+      const data=await snapshot(h.db),constraints=await checks(h.db);
+      await expect(h.outbox.ensureSchema()).rejects.toThrow("HANDOFF_STORE_UNAVAILABLE");
+      expect(h.events.at(-1)).toBe("ROLLBACK");expect(await snapshot(h.db)).toEqual(data);expect(await checks(h.db)).toEqual(constraints);
+    });
+
+  it.each(["extra-client-guard","hidden-old-name"])("rejects a correct current scope masked by %s",async scenario=>{
+    const h=setup();await h.outbox.ensureSchema();
+    await h.db.exec(scenario==="extra-client-guard"?`ALTER TABLE ${TABLE} ADD CONSTRAINT extra_client_guard CHECK(client_id<>'allmars77' OR owner_id>0) NOT VALID`:
+      `ALTER TABLE ${TABLE} ADD CONSTRAINT creator_budget_terminal_handoffs_client_id_check CHECK(owner_id>0)`);
+    const before=await checks(h.db);await expect(h.outbox.ensureSchema()).rejects.toThrow("HANDOFF_STORE_UNAVAILABLE");
+    expect(await checks(h.db)).toEqual(before);
+  });
+});
+
 describe("durable lease-intent and terminal outbox SQL",()=>{
   it("requires a committed owner-bound live PROCESSING CAS and never backfills existing terminal history",async()=>{
     const h=setup();await h.writer.ensureSchema();await h.outbox.ensureSchema();

@@ -3,12 +3,11 @@ import { allowsScheduledCreatorAuto, configuredCreatorAutoBudgetMode, configured
   creatorBudgetPolicyPath, isContinuousCreatorBudgetScope, isExtraCreatorBudgetScope, isLegacyAutoBudgetScope, isVerifiedRoomCreator,
   LIVE_ROOM_SPEND_TREND, supportsContinuousEvidence } from "./creatorBudgetScope";
 
-const CLIENT = "luckyandrich59";
-const flags = { CREATOR_READ_ENABLED: "true", CREATOR_WEB_BUDGET_LIVE_ENABLED: "true",
-  CREATOR_WEB_LUCKYANDRICH59_BUDGET_MODE: "live", CREATOR_WEB_LUCKYANDRICH59_BUDGET_LIVE_ENABLED: "true",
-  CREATOR_AUTO_BUDGET_LUCKYANDRICH59_MODE: "live", CREATOR_AUTO_BUDGET_LUCKYANDRICH59_LIVE_ENABLED: "true" };
-
-describe("isolated luckyandrich59 budget scope", () => {
+describe.each(["luckyandrich59","allmars77"] as const)("isolated %s budget scope", CLIENT => {
+  const prefix=CLIENT.toUpperCase();
+  const flags = { CREATOR_READ_ENABLED: "true", CREATOR_WEB_BUDGET_LIVE_ENABLED: "true",
+    [`CREATOR_WEB_${prefix}_BUDGET_MODE`]: "live", [`CREATOR_WEB_${prefix}_BUDGET_LIVE_ENABLED`]: "true",
+    [`CREATOR_AUTO_BUDGET_${prefix}_MODE`]: "live", [`CREATOR_AUTO_BUDGET_${prefix}_LIVE_ENABLED`]: "true" };
   it("allows only the verified-room continuous path, never a legacy grant or another account's policy", () => {
     expect(isExtraCreatorBudgetScope(CLIENT)).toBe(true);
     expect(isContinuousCreatorBudgetScope(CLIENT)).toBe(true);
@@ -18,8 +17,8 @@ describe("isolated luckyandrich59 budget scope", () => {
     expect(supportsContinuousEvidence(CLIENT, LIVE_ROOM_SPEND_TREND)).toBe(true);
     expect(supportsContinuousEvidence(CLIENT, "spend-trend")).toBe(false);
     expect(supportsContinuousEvidence(CLIENT, "verified-room")).toBe(false);
-    expect(creatorBudgetPolicyPath(CLIENT)).toBe("/luckyandrich59/policy");
-    for (const candidate of ["luckyandrich59 ", "Luckyandrich59", "luckyandrich59;DROP", "constructor"]) {
+    expect(creatorBudgetPolicyPath(CLIENT)).toBe(`/${CLIENT}/policy`);
+    for (const candidate of [`${CLIENT} `, CLIENT.toUpperCase(), `${CLIENT};DROP`, "constructor"]) {
       expect(isExtraCreatorBudgetScope(candidate)).toBe(false);
       expect(isContinuousCreatorBudgetScope(candidate)).toBe(false);
     }
@@ -33,13 +32,13 @@ describe("isolated luckyandrich59 budget scope", () => {
     expect(configuredCreatorAutoBudgetMode(flags, CLIENT)).toBe("live");
     expect(configuredCreatorScheduledAutoLive(flags, CLIENT)).toBe(true);
     expect(configuredCreatorScheduledAutoLive({ ...flags, CREATOR_AUTO_BUDGET_LIVE_ENABLED: "false" }, CLIENT)).toBe(true);
-    for (const field of ["CREATOR_READ_ENABLED", "CREATOR_WEB_BUDGET_LIVE_ENABLED", "CREATOR_WEB_LUCKYANDRICH59_BUDGET_MODE",
-      "CREATOR_WEB_LUCKYANDRICH59_BUDGET_LIVE_ENABLED", "CREATOR_AUTO_BUDGET_LUCKYANDRICH59_MODE", "CREATOR_AUTO_BUDGET_LUCKYANDRICH59_LIVE_ENABLED"]) {
+    for (const field of Object.keys(flags)) {
       expect(configuredCreatorScheduledAutoLive({ ...flags, [field]: "false" }, CLIENT)).toBe(false);
     }
     expect(configuredCreatorScheduledAutoLive({ ...flags, CREATOR_BUDGET_TEST_ENABLED: "true" }, CLIENT)).toBe(false);
     expect(configuredCreatorAutoBudgetMode(flags, "boomkan")).toBe("disabled");
     expect(configuredCreatorAutoBudgetMode(flags, "nnshop5719")).toBe("disabled");
     expect(configuredCreatorAutoBudgetMode(flags, "punpan_020")).toBe("disabled");
+    expect(configuredCreatorAutoBudgetMode(flags, CLIENT === "allmars77" ? "luckyandrich59" : "allmars77")).toBe("disabled");
   });
 });

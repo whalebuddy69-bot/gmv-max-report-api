@@ -17,6 +17,18 @@ function harness(payload: unknown = fixture(), status = 200, overrides: NodeJS.P
   return { read, fetchImpl };
 }
 describe("private read-only LINE health bridge", () => {
+  it("accepts exact nine or ten during the Allmars77 rollout without dropping an existing scope", async () => {
+    const base = fixture(); base.clients = base.clients.filter(client => client.clientId !== "allmars77");
+    expect(base.clients).toHaveLength(9);
+    await expect(harness(base).read()).resolves.toEqual(base);
+    const extra = { clientId: "allmars77", recipientReady: false, pending: 0, unconfirmed: 0, lastErrorCode: null };
+    const next = { ...base, clients: [...base.clients, extra] };
+    await expect(harness(next).read()).resolves.toEqual(next);
+    for (const clients of [next.clients.slice(1), [...base.clients, extra, extra],
+      [...base.clients.slice(1), extra], [...base.clients, { ...extra, clientId: "foreign" }]]) {
+      await expect(harness({ ...base, clients }).read()).rejects.toMatchObject({ code: "LINE_HEALTH_UNAVAILABLE" });
+    }
+  });
   it("uses one fixed GET, never returns credentials or message recipients", async () => {
     const h = harness();
     const result = await h.read();

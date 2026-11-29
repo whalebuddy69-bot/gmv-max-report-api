@@ -6,7 +6,7 @@ export function createCreatorContinuousPollScheduler({ tasks, beforeMinute }: {
   tasks: readonly (() => Promise<unknown>)[];
   beforeMinute: () => void;
 }) {
-  if (tasks.length > 9) throw new Error("CONTINUOUS_POLL_SCOPE_LIMIT");
+  if (tasks.length > 10) throw new Error("CONTINUOUS_POLL_SCOPE_LIMIT");
   let timer: ReturnType<typeof setInterval> | undefined, closed = false;
   const pending = new Set<ReturnType<typeof setTimeout>>();
   function invoke(task: () => Promise<unknown>) {

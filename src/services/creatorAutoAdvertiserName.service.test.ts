@@ -11,6 +11,7 @@ const accounts = [
   ["koolkool888", "7469805960727379976", "บริษัท จุฑากูล จำกัด0210", "koolkool888"],
   ["boomkan", "7579621103212150801", "บริษัท เทย กะ ทะ เอ็นเตอร์เทนเมนท์ จำกัด", "boomkan"],
   ["luckyandrich59", "7554249030289866769", "มาดูกันต์", "luckyandrich59"],
+  ["allmars77", "7677883232544768020", "Allmars77", "allmars77"],
 ] as const;
 
 describe("Creator Auto alert identity", () => {
