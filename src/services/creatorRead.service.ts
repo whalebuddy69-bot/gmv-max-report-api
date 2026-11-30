@@ -49,6 +49,18 @@ function scheduleEnded(end: unknown, at: Date): boolean {
 // The verified without-Shop Creator campaign returns literal string "0" in
 // top-level Shop fields. Zero is not a valid positive TikTok resource ID.
 function noShop(value: unknown): boolean { return value == null || value === "" || value === "0"; }
+// On this proven shared advertiser, discard only another independently scoped
+// Creator. This does not filter the advertiser-wide spend report.
+function distinctSrihiwIdentity(info: Row, identity: Row, binding: CreatorMonitoringBinding): boolean {
+  if (info.store_id !== "0" || info.store_authorized_bc_id !== "0" ||
+    (identity.advertiser_id !== undefined && identity.advertiser_id !== binding.advertiserId) ||
+    identity.identity_type !== "BC_AUTH_TT" || typeof identity.identity_id !== "string" ||
+    !/^[A-Za-z0-9_-]{6,100}$/.test(identity.identity_id) || /^0+$/.test(identity.identity_id) ||
+    identity.identity_id === binding.identityId || !accountId(identity.identity_authorized_bc_id) ||
+    identity.identity_authorized_bc_id === binding.identityAuthorizedBcId) return false;
+  const echoed = [info.tiktok_account_id, identity.tiktok_account_id].filter(value => value !== undefined);
+  return echoed.every(value => accountId(value) && value !== binding.tiktokAccountId) && new Set(echoed).size <= 1;
+}
 export function bangkokDay(date: Date): string {
   const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Bangkok", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(date);
   const part = (name: string) => parts.find(p => p.type === name)?.value;
@@ -123,6 +135,8 @@ export function createMonitoredCreatorReader(dependencies: CreatorReadDependenci
 /** Cache belongs to this one immutable client binding and is never financial truth. */
 function createReader({ loadToken, fetchImpl = fetch, now = () => new Date(), sleep = ms => new Promise(r => setTimeout(r, ms)) }: CreatorReadDependencies,
   clientId: string, binding: CreatorMonitoringBinding, verifyAdvertiser: boolean, manualPpanZero = false, monitorOnly = false) {
+  const srihiwSharedAdvertiser = verifyAdvertiser && clientId === "srihiw" && binding.advertiserId === "7603349337834192912" &&
+    binding.tiktokAccountId === "7575733903139373057";
   let cached: { at: number; value: Row } | undefined;
   let inFlight: Promise<Row> | undefined;
   async function read(): Promise<Row> {
@@ -130,7 +144,10 @@ function createReader({ loadToken, fetchImpl = fetch, now = () => new Date(), sl
     const accessToken = await loadToken();
     if (typeof accessToken !== "string" || accessToken.length < 16) throw new CreatorReadError("CREDENTIAL_UNAVAILABLE");
     const deadline = Date.now() + 18_000;
-    const maxCalls = manualPpanZero ? 13 : 10;
+    // Srihiw can need one advertiser row, five inventory pages, two candidate
+    // details and the full three-page spend reservation. Retain the deadline,
+    // throttling, and original request bounds for every other binding.
+    const maxCalls = manualPpanZero ? 13 : srihiwSharedAdvertiser ? 11 : 10;
     let calls = 0, lastStart = 0;
     async function get(endpoint: string, params: Row): Promise<Row> {
       if (!(ENDPOINTS.has(endpoint) || (verifyAdvertiser && endpoint === "/advertiser/info/") || (manualPpanZero && endpoint === GMV_DAY_REPORT)) ||
@@ -159,7 +176,8 @@ function createReader({ loadToken, fetchImpl = fetch, now = () => new Date(), sl
     // both explicitly for every added advertiser before interpreting money/day.
     if (verifyAdvertiser) {
       const metadata = await get("/advertiser/info/", { advertiser_ids: [binding.advertiserId], fields: ["advertiser_id", "currency", "timezone"] });
-      if (!Array.isArray(metadata.list) || metadata.list.length !== 1 || metadata.list[0]?.advertiser_id !== binding.advertiserId ||
+      if ((srihiwSharedAdvertiser && metadata.advertiser_id !== undefined && metadata.advertiser_id !== binding.advertiserId) ||
+        !Array.isArray(metadata.list) || metadata.list.length !== 1 || metadata.list[0]?.advertiser_id !== binding.advertiserId ||
         metadata.list[0]?.currency !== "THB" || metadata.list[0]?.timezone !== "Asia/Bangkok") {
         throw new CreatorReadError("CREATOR_ADVERTISER_SCOPE_UNVERIFIED");
       }
@@ -205,16 +223,22 @@ function createReader({ loadToken, fetchImpl = fetch, now = () => new Date(), sl
     for (const row of enabled) {
       const campaignId = row.campaign_id;
       const info = await get("/campaign/gmv_max/info/", { advertiser_id: binding.advertiserId, campaign_id: campaignId });
-      // The advertiser and exact BC-authorized no-Shop identity must be proven
-      // even for a row we might discard. A different account's end is no proof.
+      const identity = Array.isArray(info.identity_list) && info.identity_list.length === 1 ? info.identity_list[0] : null;
+      // Scope must be proven even for a row we might discard. A different
+      // account's end, a missing binding, or contradictory data is no proof.
       if (info.campaign_id !== campaignId || info.advertiser_id !== binding.advertiserId || info.shopping_ads_type !== "LIVE" || info.operation_status !== "ENABLE"
         || !noShop(info.store_id) || !noShop(info.store_authorized_bc_id)
-        || !Array.isArray(info.identity_list) || info.identity_list.length !== 1
-        || info.identity_list[0]?.identity_id !== binding.identityId || info.identity_list[0].identity_type !== binding.identityType
-        || info.identity_list[0].identity_authorized_bc_id !== binding.identityAuthorizedBcId
-        || ((monitorOnly || compareSchedules) && binding.tiktokAccountId !== null &&
-          [info.tiktok_account_id, info.identity_list[0].tiktok_account_id].some(value => value !== undefined && value !== binding.tiktokAccountId))
-        || !noShop(info.identity_list[0].store_id) || !noShop(info.identity_list[0].identity_authorized_shop_id)) throw new CreatorReadError("CREATOR_IDENTITY_BINDING_UNVERIFIED");
+        || !identity || !noShop(identity.store_id) || !noShop(identity.identity_authorized_shop_id) ||
+        (srihiwSharedAdvertiser && identity.advertiser_id !== undefined && identity.advertiser_id !== binding.advertiserId)) {
+        throw new CreatorReadError("CREATOR_IDENTITY_BINDING_UNVERIFIED");
+      }
+      if (srihiwSharedAdvertiser && distinctSrihiwIdentity(info, identity, binding)) continue;
+      if (identity.identity_id !== binding.identityId || identity.identity_type !== binding.identityType ||
+        identity.identity_authorized_bc_id !== binding.identityAuthorizedBcId ||
+        ((monitorOnly || compareSchedules || srihiwSharedAdvertiser) && binding.tiktokAccountId !== null &&
+          [info.tiktok_account_id, identity.tiktok_account_id].some(value => value !== undefined && value !== binding.tiktokAccountId))) {
+        throw new CreatorReadError("CREATOR_IDENTITY_BINDING_UNVERIFIED");
+      }
       const schedule = campaignSchedule(info);
       // A lone legacy row may omit a schedule; unknown never resolves ambiguity.
       if (compareSchedules && schedule.scheduleStartAt === null) ambiguous();

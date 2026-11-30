@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { CREATOR_BINDING as B, createCreatorReader, minor } from "./creatorRead.service";
+import { CREATOR_BINDING as B, createCreatorReader, createExtraCreatorReader, minor, type CreatorReadBinding } from "./creatorRead.service";
 
 const TOKEN = "secret-token-canary-not-for-output";
 const CAMPAIGN = "1881012999140370";
@@ -9,10 +9,11 @@ const FUTURE = { schedule_type: "START_END", schedule_start_time: "2026-11-06 10
 const ENABLED_PAIR = [CAMPAIGN, OTHER].map(campaign_id => ({ advertiser_id: B.advertiserId, campaign_id, operation_status: "ENABLE" }));
 function setup(overrides: Record<string, any> = {}) {
   const calls: Array<{ url: URL; init: RequestInit }> = [];
+  const binding: CreatorReadBinding = overrides.binding ?? B;
   let clock = Date.parse(overrides.now ?? "2026-11-06T08:00:00Z");
   const setTime = (time: string) => { clock = Date.parse(time); };
-  const info = { advertiser_id: B.advertiserId, campaign_id: CAMPAIGN, campaign_name: "Ppan Creator", shopping_ads_type: "LIVE", operation_status: "ENABLE", budget: 3000, roas_bid: 32,
-    identity_list: [{ identity_id: B.identityId, identity_type: B.identityType, identity_authorized_bc_id: B.identityAuthorizedBcId, store_id: null }], ...overrides.info };
+  const info = { advertiser_id: binding.advertiserId, campaign_id: CAMPAIGN, campaign_name: "Creator fixture", shopping_ads_type: "LIVE", operation_status: "ENABLE", budget: 3000, roas_bid: 32,
+    identity_list: [{ identity_id: binding.identityId, identity_type: binding.identityType, identity_authorized_bc_id: binding.identityAuthorizedBcId, store_id: null }], ...overrides.info };
   const fetchImpl = vi.fn(async (input: any, init: any) => {
     const url = new URL(input); calls.push({ url, init });
     expect(url.origin).toBe("https://business-api.tiktok.com");
@@ -20,7 +21,13 @@ function setup(overrides: Record<string, any> = {}) {
     expect(init.headers["Access-Token"]).toBe(TOKEN);
     expect(url.searchParams.has("store_id")).toBe(false);
     let data;
-    if (url.pathname.endsWith("/gmv_max/campaign/get/")) data = { list: overrides.campaigns ?? [{ advertiser_id: B.advertiserId, campaign_id: CAMPAIGN, operation_status: "ENABLE" }], page_info: { page: 1, total_page: 1, total_number: (overrides.campaigns ?? [1]).length } };
+    const page = Number(url.searchParams.get("page") ?? 1);
+    if (url.pathname.endsWith("/advertiser/info/")) data = { list: [{ advertiser_id: binding.advertiserId, currency: "THB", timezone: "Asia/Bangkok" }] };
+    else if (url.pathname.endsWith("/gmv_max/campaign/get/")) {
+      const list = overrides.campaigns ?? [{ advertiser_id: binding.advertiserId, campaign_id: CAMPAIGN, operation_status: "ENABLE" }];
+      const pages = overrides.campaignPages ?? [list];
+      data = { list: pages[page - 1], page_info: { page, total_page: pages.length, total_number: pages.flat().length } };
+    }
     else if (url.pathname.endsWith("/campaign/gmv_max/info/")) {
       const requested = url.searchParams.get("campaign_id")!;
       data = { ...info, campaign_id: requested, ...overrides.info, ...overrides.infoById?.[requested] };
@@ -32,12 +39,15 @@ function setup(overrides: Record<string, any> = {}) {
         { dimensions: { campaign_id: CAMPAIGN, country_code: "TH", stat_time_day: "2026-11-06 00:00:00" }, metrics: { spend: "2723.52", roi: "99", gmv: "100000" } },
         { dimensions: { campaign_id: "1880857574137137", country_code: "TH", stat_time_day: "2026-11-06 00:00:00" }, metrics: { spend: "100.00" } },
       ];
-      data = { list, page_info: { page: 1, total_page: list.length ? 1 : 0, total_number: list.length, ...overrides.reportPagination } };
+      const pages = overrides.reportPages ?? [list];
+      data = { list: pages[page - 1], page_info: { page, total_page: pages.flat().length ? pages.length : 0,
+        total_number: pages.flat().length, ...overrides.reportPagination } };
     }
     return new Response(JSON.stringify({ code: 0, data }), { status: 200, headers: { "Content-Type": "application/json" } });
   }) as unknown as typeof fetch;
   const loadToken = vi.fn(async () => TOKEN);
-  return { calls, loadToken, setTime, read: createCreatorReader({ loadToken, fetchImpl, now: () => new Date(clock), sleep: async () => {} }) };
+  const deps = { loadToken, fetchImpl, now: () => new Date(clock), sleep: async () => {} };
+  return { calls, loadToken, setTime, read: overrides.binding ? createExtraCreatorReader(deps, overrides.clientId ?? "srihiw", binding) : createCreatorReader(deps) };
 }
 describe("Ppan-only Creator reader", () => {
   it("reads exact Creator tuple without Shop and keeps actual ROI distinct from ROI Target", async () => {
@@ -157,5 +167,55 @@ describe("Ppan-only Creator reader", () => {
   it("converts decimal money without floating point arithmetic", () => {
     expect(minor("2723.52")).toBe(272352); expect(minor(3000)).toBe(300000);
     for (const v of ["-1", "1e3", "1.001", "NaN", Number.NaN, Infinity]) expect(() => minor(v)).toThrow();
+  });
+});
+
+describe("exact Srihiw shared-advertiser selection", () => {
+  const binding = { advertiserId: "7603349337834192912", tiktokAccountId: "7575733903139373057",
+    identityId: "srihiw-bound-creator", identityType: "BC_AUTH_TT", identityAuthorizedBcId: "7627179356976201745" } as const;
+  const own = "1882915248523297", foreign = "1883209196419249";
+  const other = { identity_id: "other-creator-identity", identity_type: "BC_AUTH_TT", identity_authorized_bc_id: "7627179356976201746" };
+  const live = { store_id: "0", store_authorized_bc_id: "0", schedule_type: "FROM_NOW", schedule_start_time: "2026-11-06 00:00:00" };
+  const list = [own, foreign].map(campaign_id => ({ advertiser_id: binding.advertiserId, campaign_id, operation_status: "ENABLE" }));
+  const reportRow = (campaign_id: string, spend: string) => ({ dimensions: { campaign_id, country_code: "TH", stat_time_day: "2026-11-06" }, metrics: { spend } });
+  const fixture = (infoById: Record<string, unknown> = { [foreign]: { identity_list: [other] } }, overrides = {}) =>
+    setup({ binding, campaigns: list, info: live, infoById, report: [reportRow(own, "300.00"), reportRow(foreign, "400.12")], ...overrides });
+
+  it("uses all eleven reserved calls with five complete list pages, and counts foreign spend against the ceiling", async () => {
+    const inventory = [...list, ...Array.from({ length: 436 }, (_, i) => ({
+      advertiser_id: binding.advertiserId, campaign_id: `1882000000000${String(i).padStart(3, "0")}`, operation_status: "DISABLE",
+    }))];
+    const campaignPages = Array.from({ length: 5 }, (_, i) => inventory.slice(i * 100, i * 100 + 100));
+    const h = fixture(undefined, { campaignPages, reportPages: [[reportRow(own, "300.00")], [reportRow(foreign, "400.12")], [reportRow("1882000000000000", "10.00")]] });
+    expect(await h.read()).toMatchObject({ binding, campaign: { campaignId: own, spendMinor: 30_000 },
+      quality: { aggregateSpendComplete: true, aggregateSpendMinor: 71_012 } });
+    expect(h.calls).toHaveLength(11);
+    expect(h.calls.map(({ url }) => url.searchParams.get("campaign_id")).filter(Boolean)).toEqual([own, foreign]);
+  });
+
+  it.each([
+    { identity_list: [{ ...other, identity_authorized_bc_id: binding.identityAuthorizedBcId }] },
+    { identity_list: [{ ...other, identity_id: binding.identityId }] },
+    { identity_list: [{ ...other, identity_id: "000000" }] },
+    { identity_list: [{ ...other, identity_type: "TT_USER" }] },
+    { identity_list: [{ ...other, advertiser_id: "1234567890123456" }] },
+    { identity_list: [{ ...other, tiktok_account_id: binding.tiktokAccountId }] },
+    { identity_list: [{ ...other, tiktok_account_id: "1234567890123457" }], tiktok_account_id: "1234567890123456" },
+    { identity_list: [{ ...other, identity_authorized_shop_id: "1234567890123456" }] },
+    { identity_list: [{ ...other, tiktok_account_id: "?" }] },
+    { tiktok_account_id: binding.tiktokAccountId },
+    { advertiser_id: "1234567890123456" },
+    { store_id: "1234567890123456" },
+    { store_authorized_bc_id: undefined },
+  ])("fails closed if the second row's foreign scope is missing or conflicts (%j)", async mismatch => {
+    const h = fixture({ [foreign]: { identity_list: [other], ...mismatch } });
+    await expect(h.read()).rejects.toMatchObject({ code: "CREATOR_IDENTITY_BINDING_UNVERIFIED" });
+    expect(h.calls.every(({ url }) => !url.pathname.endsWith("/report/integrated/get/"))).toBe(true);
+  });
+
+  it("retains ambiguity for two current own campaigns and does not use the foreign exception on other scopes", async () => {
+    await expect(fixture({}).read()).rejects.toMatchObject({ code: "MULTIPLE_ENABLED_CAMPAIGNS_REVIEW_REQUIRED" });
+    await expect(fixture(undefined, { clientId: "myushop4" }).read()).rejects.toMatchObject({ code: "CREATOR_IDENTITY_BINDING_UNVERIFIED" });
+    await expect(fixture(undefined, { campaigns: [list[1]] }).read()).resolves.toMatchObject({ campaign: null });
   });
 });
