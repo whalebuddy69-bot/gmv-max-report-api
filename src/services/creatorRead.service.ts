@@ -46,6 +46,14 @@ export function campaignSchedule(info: Record<string, unknown>): { scheduleStart
 function scheduleEnded(end: unknown, at: Date): boolean {
   return typeof end === "string" && Date.parse(end) <= at.getTime();
 }
+function srihiwCampaignSchedule(info: Row): ReturnType<typeof campaignSchedule> {
+  const strict = campaignSchedule(info);
+  if (strict.scheduleStartAt !== null || (info.schedule_type !== "SCHEDULE_FROM_NOW" && info.schedule_type !== "FROM_NOW")) return strict;
+  // This advertiser returns an explicit valid end even for FROM_NOW. Keep it
+  // as an upper bound (the exact writer does too); never turn it into no end.
+  const start = scheduleIso(info.schedule_start_time), end = scheduleIso(info.schedule_end_time);
+  return start !== null && end !== null && end > start ? { scheduleStartAt: start, scheduleEndAt: end } : strict;
+}
 // The verified without-Shop Creator campaign returns literal string "0" in
 // top-level Shop fields. Zero is not a valid positive TikTok resource ID.
 function noShop(value: unknown): boolean { return value == null || value === "" || value === "0"; }
@@ -239,7 +247,7 @@ function createReader({ loadToken, fetchImpl = fetch, now = () => new Date(), sl
           [info.tiktok_account_id, identity.tiktok_account_id].some(value => value !== undefined && value !== binding.tiktokAccountId))) {
         throw new CreatorReadError("CREATOR_IDENTITY_BINDING_UNVERIFIED");
       }
-      const schedule = campaignSchedule(info);
+      const schedule = srihiwSharedAdvertiser ? srihiwCampaignSchedule(info) : campaignSchedule(info);
       // A lone legacy row may omit a schedule; unknown never resolves ambiguity.
       if (compareSchedules && schedule.scheduleStartAt === null) ambiguous();
       verified.push({ campaignId, info, schedule });

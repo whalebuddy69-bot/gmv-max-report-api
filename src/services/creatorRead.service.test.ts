@@ -186,11 +186,20 @@ describe("exact Srihiw shared-advertiser selection", () => {
       advertiser_id: binding.advertiserId, campaign_id: `1882000000000${String(i).padStart(3, "0")}`, operation_status: "DISABLE",
     }))];
     const campaignPages = Array.from({ length: 5 }, (_, i) => inventory.slice(i * 100, i * 100 + 100));
-    const h = fixture(undefined, { campaignPages, reportPages: [[reportRow(own, "300.00")], [reportRow(foreign, "400.12")], [reportRow("1882000000000000", "10.00")]] });
-    expect(await h.read()).toMatchObject({ binding, campaign: { campaignId: own, spendMinor: 30_000 },
+    const h = fixture({ [own]: { ...live, schedule_type: "SCHEDULE_FROM_NOW", schedule_end_time: "2036-11-03 00:00:00" },
+      [foreign]: { identity_list: [other] } }, { campaignPages, reportPages: [[reportRow(own, "300.00")], [reportRow(foreign, "400.12")], [reportRow("1882000000000000", "10.00")]] });
+    expect(await h.read()).toMatchObject({ binding, campaign: { campaignId: own, spendMinor: 30_000, scheduleEndAt: "2036-11-03T00:00:00.000Z" },
       quality: { aggregateSpendComplete: true, aggregateSpendMinor: 71_012 } });
     expect(h.calls).toHaveLength(11);
     expect(h.calls.map(({ url }) => url.searchParams.get("campaign_id")).filter(Boolean)).toEqual([own, foreign]);
+  });
+
+  it("does not treat an expired FROM_NOW end as unbounded or accept a malformed end", async () => {
+    const exact = (end: string) => fixture({ [own]: { ...live, schedule_type: "SCHEDULE_FROM_NOW", schedule_end_time: end },
+      [foreign]: { identity_list: [other] } });
+    await expect(exact("2026-11-06 00:01:00").read()).resolves.toMatchObject({ campaign: null });
+    await expect(exact("2026-11-31 00:01:00").read()).rejects.toMatchObject({ code: "MULTIPLE_ENABLED_CAMPAIGNS_REVIEW_REQUIRED" });
+    await expect(exact("2026-11-05 00:01:00").read()).rejects.toMatchObject({ code: "MULTIPLE_ENABLED_CAMPAIGNS_REVIEW_REQUIRED" });
   });
 
   it.each([
