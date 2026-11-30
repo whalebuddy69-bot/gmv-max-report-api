@@ -2,9 +2,13 @@ import { bangkokDay, campaignSchedule, minor, type CreatorMonitoringBinding, typ
 
 const BASE = "https://business-api.tiktok.com/open_api/v1.3";
 const LIST = "/gmv_max/campaign/get/", REPORT = "/gmv_max/report/get/", INFO = "/campaign/gmv_max/info/", ADVERTISER = "/advertiser/info/";
-const MAX_PAGES = 5, PAGE_SIZE = 100, MAX_CALLS = 40, BUDGET_MS = 24_000, TIMEOUT_MS = 6_000, MAX_BYTES = 1_048_576;
+const MAX_PAGES = 5, PAGE_SIZE = 100, MAX_DETAIL_CANDIDATES = 50;
+// Reserve pagination independently from detail reads. Skipped expired/foreign rows
+// must not silently consume the forty-row display allowance or financial authority.
+const MAX_CALLS = 1 + 2 * MAX_PAGES + MAX_DETAIL_CANDIDATES, BUDGET_MS = 35_000, TIMEOUT_MS = 6_000, MAX_BYTES = 1_048_576;
 const CACHE_MS = 12_000, FAILURE_CACHE_MS = 12_000;
 export const CREATOR_DAY_MAX_ROWS = 40;
+export const CREATOR_DAY_MAX_READ_ONLY_ROWS = 10;
 const ID = /^[1-9]\d{5,30}$/;
 type Status = "ENABLE" | "DISABLE" | "DELETE";
 type Coverage = "complete" | "partial" | "unavailable";
@@ -14,8 +18,14 @@ export type CreatorCampaignDayRow = DayMetrics & {
   campaignId: string; campaignName: string; operationStatus: Status; dailyBudgetMinor: number | null;
   targetRoi: number | null; roi: number | null; scheduleStartAt: string | null; scheduleEndAt: string | null;
 };
+export type CreatorReadOnlyCampaignDayRow = {
+  campaignId: string; campaignName: string; operationStatus: Status;
+  kind: "creator"; reason: "DIFFERENT_CREATOR_IDENTITY";
+};
 export type CreatorCampaignDay = {
   reportingDate: string; observedAt: string | null; coverage: Coverage; campaigns: CreatorCampaignDayRow[];
+  /** Same authorized advertiser, but not this Creator's write binding. No metrics or authority. */
+  readOnlyCampaigns?: CreatorReadOnlyCampaignDayRow[];
 };
 
 const isRecord = (v: unknown): v is Data => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -63,9 +73,9 @@ export function createCreatorCampaignDayReader({ loadToken, fetchImpl = fetch, n
   let inFlight: { day: string; promise: Promise<CreatorCampaignDay> } | undefined;
 
   async function read(day: string): Promise<CreatorCampaignDay> {
+    const deadline = Date.now() + BUDGET_MS;
     const token = await loadToken();
     if (typeof token !== "string" || !/^[^\x00-\x20\x7f]{16,4096}$/.test(token)) unverified();
-    const deadline = Date.now() + BUDGET_MS;
     let calls = 0, lastStart = 0;
     async function get(path: typeof LIST | typeof REPORT | typeof INFO | typeof ADVERTISER, params: Data): Promise<Data> {
       if (++calls > MAX_CALLS || Date.now() >= deadline) unverified();
@@ -89,34 +99,39 @@ export function createCreatorCampaignDayReader({ loadToken, fetchImpl = fetch, n
       const items = new Map<string, T>();
       let totalPages: number | undefined, totalRows: number | undefined;
       for (let page = 1; page <= MAX_PAGES; page++) {
-        const data = await get(path, { advertiser_id: binding.advertiserId, ...params, page, page_size: PAGE_SIZE });
-        const p = data.page_info;
-        if (data.advertiser_id !== undefined && data.advertiser_id !== binding.advertiserId) unverified();
-        if (!isRecord(p) || p.page !== page || (p.page_size !== undefined && p.page_size !== PAGE_SIZE) ||
-          typeof p.total_page !== "number" || !Number.isSafeInteger(p.total_page) || p.total_page < 0 ||
-          typeof p.total_number !== "number" || !Number.isSafeInteger(p.total_number) || p.total_number < 0 ||
-          !Array.isArray(data.list) || data.list.length > PAGE_SIZE || (p.total_page > 0 && p.total_page < page) ||
-          (p.total_page === 0 && data.list.length !== 0) || (page > 1 && (p.total_page !== totalPages || p.total_number !== totalRows))) unverified();
-        totalPages = p.total_page; totalRows = p.total_number;
-        for (const row of data.list) {
-          const { key, item } = parse(row);
-          if (items.has(key)) unverified();
-          items.set(key, item);
-        }
-        if (page >= totalPages) {
-          if (items.size !== totalRows) unverified();
-          return { items, complete: true };
-        }
+        try {
+          const data = await get(path, { advertiser_id: binding.advertiserId, ...params, page, page_size: PAGE_SIZE });
+          const p = data.page_info;
+          if (data.advertiser_id !== undefined && data.advertiser_id !== binding.advertiserId) unverified();
+          if (!isRecord(p) || p.page !== page || (p.page_size !== undefined && p.page_size !== PAGE_SIZE) ||
+            typeof p.total_page !== "number" || !Number.isSafeInteger(p.total_page) || p.total_page < 0 ||
+            typeof p.total_number !== "number" || !Number.isSafeInteger(p.total_number) || p.total_number < 0 ||
+            !Array.isArray(data.list) || data.list.length > PAGE_SIZE || (p.total_page > 0 && p.total_page < page) ||
+            (p.total_page === 0 && (data.list.length !== 0 || p.total_number !== 0)) ||
+            (page > 1 && (p.total_page !== totalPages || p.total_number !== totalRows))) unverified();
+          // Commit only a wholly validated page. A later transport/scope/shape
+          // failure may retain earlier exact pages, never a fragment of this one.
+          const batch = new Map<string, T>();
+          for (const row of data.list) {
+            const { key, item } = parse(row);
+            if (items.has(key) || batch.has(key)) unverified();
+            batch.set(key, item);
+          }
+          if (items.size + batch.size > p.total_number ||
+            (page >= p.total_page && items.size + batch.size !== p.total_number)) unverified();
+          totalPages = p.total_page; totalRows = p.total_number;
+          for (const [key, item] of batch) items.set(key, item);
+          if (page >= totalPages) return { items, complete: true, available: true };
+        } catch { return { items, complete: false, available: page > 1 }; }
       }
-      return { items, complete: false };
+      return { items, complete: false, available: true };
     }
 
     const listed = await pages(LIST, { filtering: { gmv_max_promotion_types: ["LIVE_GMV_MAX"] },
       fields: ["advertiser_id", "campaign_id", "operation_status"] }, row => {
       if (!isRecord(row) || row.advertiser_id !== binding.advertiserId || !safeId(row.campaign_id) || !status(row.operation_status)) unverified();
       return { key: row.campaign_id, item: row.operation_status };
-    }).catch(() => null);
-    let metricsIncomplete = false;
+    });
     const reported = await pages(REPORT, { store_ids: ["0"], start_date: day, end_date: day, dimensions: ["campaign_id", "stat_time_day"],
       metrics: ["cost", "all_shops_gross_revenue", "all_shops_orders", "live_views"],
       filtering: { gmv_max_promotion_types: ["LIVE"], campaign_statuses: ["STATUS_ALL"] } }, row => {
@@ -129,46 +144,69 @@ export function createCreatorCampaignDayReader({ loadToken, fetchImpl = fetch, n
       const spendMinor = money(row.metrics.cost), gmvMinor = money(row.metrics.all_shops_gross_revenue);
       const skuOrders = count(row.metrics.all_shops_orders), liveViews = count(row.metrics.live_views);
       const activityToday = [spendMinor, gmvMinor, skuOrders, liveViews].some(value => value !== null && value > 0);
-      if (!activityToday && [spendMinor, gmvMinor, skuOrders, liveViews].some(value => value === null)) metricsIncomplete = true;
       return { key: d.campaign_id, item: { spendMinor, gmvMinor, skuOrders, liveViews, activityToday } };
-    }).catch(() => null);
+    });
 
-    if (!listed && !reported) return empty(day);
-    let complete = listed?.complete === true && reported?.complete === true && !metricsIncomplete;
+    if (!listed.available && !reported.available) return empty(day);
+    const metricsIncomplete = [...reported.items.values()].some(metrics => !metrics.activityToday &&
+      [metrics.spendMinor, metrics.gmvMinor, metrics.skuOrders, metrics.liveViews].some(value => value === null));
+    let complete = listed.complete && reported.complete && !metricsIncomplete;
     const candidates = new Set<string>();
-    for (const [id, operation] of listed?.items ?? []) if (operation === "ENABLE") candidates.add(id);
-    for (const [id, metrics] of reported?.items ?? []) if (metrics.activityToday) candidates.add(id);
-    if (candidates.size > CREATOR_DAY_MAX_ROWS) complete = false;
+    for (const [id, operation] of listed.items) if (operation === "ENABLE") candidates.add(id);
+    for (const [id, metrics] of reported.items) if (metrics.activityToday) candidates.add(id);
+    // Verified same-day activity precedes zero/unknown-spend ENABLE history.
+    // IDs only make ordering deterministic; they are not timestamps or authority.
+    const ordered = [...candidates].sort((a, b) => Number(reported.items.get(b)?.activityToday === true) -
+      Number(reported.items.get(a)?.activityToday === true) || b.length - a.length || b.localeCompare(a));
+    if (ordered.length > MAX_DETAIL_CANDIDATES) complete = false;
     const campaigns: CreatorCampaignDayRow[] = [];
-    for (const id of [...candidates].slice(0, CREATOR_DAY_MAX_ROWS)) {
+    const readOnlyCampaigns: CreatorReadOnlyCampaignDayRow[] = [];
+    let inspected = 0;
+    for (const id of ordered.slice(0, MAX_DETAIL_CANDIDATES)) {
+      inspected++;
       try {
         const info = await get(INFO, { advertiser_id: binding.advertiserId, campaign_id: id });
         if (info.advertiser_id !== binding.advertiserId || info.campaign_id !== id || info.shopping_ads_type !== "LIVE" ||
           !status(info.operation_status) || !Array.isArray(info.identity_list) || info.identity_list.length !== 1 || !isRecord(info.identity_list[0])) unverified();
         const identity = info.identity_list[0];
-        // Explicit Shop/foreign identity campaigns do not belong to this Creator and are never returned.
+        if (identity.advertiser_id !== undefined && identity.advertiser_id !== binding.advertiserId) unverified();
+        // Shop campaigns stay in the separate discovery/reporting surface.
         if (safeId(info.store_id) || safeId(info.store_authorized_bc_id) || safeId(identity.store_id) || safeId(identity.identity_authorized_shop_id)) continue;
-        if (typeof identity.identity_id === "string" && identity.identity_id.length >= 6 && identity.identity_id !== binding.identityId) continue;
-        if (!absentShop(info.store_id) || !absentShop(info.store_authorized_bc_id) || !absentShop(identity.store_id) || !absentShop(identity.identity_authorized_shop_id) ||
-          identity.identity_id !== binding.identityId || identity.identity_type !== binding.identityType ||
-          identity.identity_authorized_bc_id !== binding.identityAuthorizedBcId ||
-          (binding.tiktokAccountId !== null && info.tiktok_account_id !== undefined && info.tiktok_account_id !== binding.tiktokAccountId)) unverified();
-        const before = listed?.items.get(id);
+        if (!absentShop(info.store_id) || !absentShop(info.store_authorized_bc_id) || !absentShop(identity.store_id) || !absentShop(identity.identity_authorized_shop_id)) unverified();
+        const before = listed.items.get(id);
         if (before !== undefined && before !== info.operation_status) complete = false;
-        const metrics = reported?.items.get(id) ?? { spendMinor: null, gmvMinor: null, skuOrders: null, liveViews: null, activityToday: false };
+        const metrics = reported.items.get(id) ?? { spendMinor: null, gmvMinor: null, skuOrders: null, liveViews: null, activityToday: false };
         if (info.operation_status !== "ENABLE" && !metrics.activityToday) continue;
+        const schedule = campaignSchedule(info);
+        if (schedule.scheduleEndAt !== null && Date.parse(schedule.scheduleEndAt) <= now().getTime() && !metrics.activityToday) continue;
         const dailyBudgetMinor = money(info.budget), name = campaignName(info.campaign_name, token);
+        if (identity.identity_id !== binding.identityId || identity.identity_type !== binding.identityType ||
+          identity.identity_authorized_bc_id !== binding.identityAuthorizedBcId) {
+          if (typeof identity.identity_id !== "string" || !/^[A-Za-z0-9_-]{6,100}$/.test(identity.identity_id) || /^0+$/.test(identity.identity_id) ||
+            identity.identity_type !== "BC_AUTH_TT" || !safeId(identity.identity_authorized_bc_id)) unverified();
+          if (readOnlyCampaigns.length >= CREATOR_DAY_MAX_READ_ONLY_ROWS) { complete = false; continue; }
+          readOnlyCampaigns.push({ campaignId: id, campaignName: name || "แคมเปญ Creator", operationStatus: info.operation_status,
+            kind: "creator", reason: "DIFFERENT_CREATOR_IDENTITY" });
+          continue;
+        }
+        if (binding.tiktokAccountId !== null && [info.tiktok_account_id, identity.tiktok_account_id]
+          .some(value => value !== undefined && value !== binding.tiktokAccountId)) unverified();
+        if (campaigns.length >= CREATOR_DAY_MAX_ROWS) { complete = false; continue; }
         campaigns.push({ campaignId: id, campaignName: name || "แคมเปญ Creator", operationStatus: info.operation_status,
           dailyBudgetMinor: dailyBudgetMinor && dailyBudgetMinor > 0 ? dailyBudgetMinor : null,
           targetRoi: typeof info.roas_bid === "number" && Number.isFinite(info.roas_bid) && info.roas_bid > 0 ? info.roas_bid : null,
           ...metrics,
           roi: metrics.spendMinor !== null && metrics.spendMinor > 0 && metrics.gmvMinor !== null ? metrics.gmvMinor / metrics.spendMinor : null,
-          ...campaignSchedule(info) });
+          ...schedule });
       } catch { complete = false; }
     }
+    if (inspected < ordered.length) complete = false;
+    campaigns.sort((a, b) => Number(b.operationStatus === "ENABLE") - Number(a.operationStatus === "ENABLE") ||
+      b.campaignId.length - a.campaignId.length || b.campaignId.localeCompare(a.campaignId));
     const observed = now();
     if (bangkokDay(observed) !== day) return empty(bangkokDay(observed));
-    return { reportingDate: day, observedAt: observed.toISOString(), coverage: complete ? "complete" : "partial", campaigns };
+    return { reportingDate: day, observedAt: observed.toISOString(), coverage: complete ? "complete" : "partial", campaigns,
+      ...(readOnlyCampaigns.length ? { readOnlyCampaigns } : {}) };
   }
 
   return async function campaignDay(): Promise<CreatorCampaignDay> {

@@ -2,7 +2,7 @@ import { AppDataSource } from "../db/dataSource";
 import { StoreCatalog } from "../entities/StoreCatalog";
 import { SyncTarget } from "../entities/SyncTarget";
 import { discoverSyncTargets } from "./dailySync.service";
-import { describeError } from "../utils/errors";
+import { describeError, TokenExpiredError } from "../utils/errors";
 import { logger } from "../utils/logger";
 
 /**
@@ -22,7 +22,7 @@ export type StoreAuthorizationStatus =
   | "syncDisabled"
   /** Ours by token, but no sync_targets row yet, discovery has not run since. */
   | "notDiscovered"
-  /** Another ad account holds GMV Max rights. This is the "go authorize it" case. */
+  /** Reauthorize the existing ad account or authorize the exclusive one. */
   | "notAuthorized"
   /** TikTok reports GMV Max is not available for this shop at all. */
   | "gmvMaxUnavailable";
@@ -148,6 +148,23 @@ function classify(
   }
 
   if (target.lastError) {
+    // Older sync rows store describeError(), not an error code. Only classify
+    // the canonical token error for this advertiser, never arbitrary provider text.
+    const tokenError = new TokenExpiredError(advertiserId).message;
+    if (target.lastError === tokenError || target.lastError.startsWith(tokenError + " [TikTok: ")) {
+      return {
+        status: "notAuthorized",
+        reason: `TikTok ไม่ให้สิทธิ์อ่านผ่าน Ad Account ${advertiserId} แล้ว ข้อมูลเดิมยังอยู่`,
+        action: "ขอสิทธิ์ Ad Account เดิมใหม่ แล้วค่อยสั่ง Sync",
+      };
+    }
+    if (target.lastError === `ไม่พบ store ${store.storeId} หรือไม่มี store_authorized_bc_id`) {
+      return {
+        status: "syncError",
+        reason: `TikTok ไม่คืนร้านนี้หรือสิทธิ์ Business Center ผ่าน Ad Account ${advertiserId}`,
+        action: "ให้ผู้ดูแล Business Center ตรวจการเชื่อมร้านกับ Ad Account ที่ใช้ Sync แล้วค่อยลองใหม่",
+      };
+    }
     return {
       status: "syncError",
       reason: `sync ครั้งล่าสุดล้มเหลว: ${target.lastError}`,

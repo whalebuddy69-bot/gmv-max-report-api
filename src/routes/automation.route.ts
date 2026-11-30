@@ -3,7 +3,8 @@ import type { ErrorRequestHandler, Request, Response } from "express";
 import { requireAuth } from "../middleware/auth";
 import { bangkokDay, CREATOR_BINDING, CreatorReadError, createCreatorReader } from "../services/creatorRead.service";
 import { createCreatorAutomationPerformance } from "../services/creatorAutomationPerformance.service";
-import { CREATOR_DAY_MAX_ROWS, createCreatorCampaignDayReader, type CreatorCampaignDay, type CreatorCampaignDayRow } from "../services/creatorCampaignDay.service";
+import { CREATOR_DAY_MAX_ROWS, CREATOR_DAY_MAX_READ_ONLY_ROWS, createCreatorCampaignDayReader, type CreatorCampaignDay, type CreatorCampaignDayRow,
+  type CreatorReadOnlyCampaignDayRow } from "../services/creatorCampaignDay.service";
 import { createCreatorIdentityUsernameReader, verifiedTikTokUsername } from "../services/creatorIdentityUsername.service";
 import { createAutomationReadRegistry, parseExtraAutomationClients, parseVerifiedAutomationBindings,
   PPAN_AUTOMATION_CREATOR, validAutomationClientId } from "../services/creatorAutomationRegistry.service";
@@ -12,6 +13,7 @@ import type { AutomationAccessReason, AutomationCreator, AutomationCreatorReadAd
 import { createVerifiedExtraCreatorReadAdapter } from "../services/creatorAutomationExtraRead.service";
 import { createProductionLiveGmvDiscoveryScanner } from "../services/liveGmvDiscovery.service";
 import { createCreatorMonitorRuntime } from "../services/creatorMonitor.runtime";
+import { createAutomationReadLimit } from "../services/automationReadLimit";
 import type { CreatorMonitorCandidate } from "../services/creatorMonitorProof.service";
 import { AppError } from "../utils/errors";
 import { loadCreatorToken } from "./creatorRead.route";
@@ -21,7 +23,6 @@ const MAX_PERFORMANCE_AGE_MS = 190_000; // 3m server cache plus bounded provider
 const MAX_CAMPAIGN_DAY_AGE_MS = 35_000;
 const MAX_VIEWERS = 100;
 const VIEWER_WINDOW_MS = 60_000;
-const VIEWER_REQUEST_LIMIT = 24;
 const LIVE_DISCOVERY_ORIGIN = "https://report.whalebuddy69.com";
 const MAX_ENROLL_SNAPSHOT_AGE_MS = 15 * 60_000;
 const DISCOVERY_ID = /^[1-9]\d{5,30}$/;
@@ -51,7 +52,8 @@ type Campaign = { campaignId: string; campaignName: string; campaignStatus: "ACT
   spendMinor: number | null; targetRoi: number | null; currency: "THB";
   scheduleStartAt: string | null; scheduleEndAt: string | null; viewerBoostBudgetMinor: number | null };
 type Observation = { observedAt: string; reportingDate: string; campaign: Campaign | null };
-type ObservationResult = { view: Observation; accessReason?: never } | { view: null; accessReason: AutomationAccessReason };
+type ObservationResult = { view: Observation; accessReason?: never; campaignReviewRequired?: never }
+  | { view: null; accessReason: AutomationAccessReason; campaignReviewRequired?: true };
 type PerformancePoint = { hour: string; spendMinor: number | null; gmvMinor: number | null;
   orders: number | null; roi: number | null; liveViews: number | null };
 type PerformanceObservation = { observedAt: string; series: PerformancePoint[] };
@@ -164,7 +166,7 @@ function verifyPerformance(raw: unknown, reportingDate: string, now: Date): Perf
   return { observedAt: raw.observedAt, series: points.sort((a, b) => a.hour.localeCompare(b.hour)) };
 }
 
-function verifyCampaignDay(raw: unknown, now: Date): CreatorCampaignDay {
+function verifyCampaignDay(raw: unknown, now: Date, includeReadOnly = false): CreatorCampaignDay {
   const reportingDate = bangkokDay(now);
   const unavailable: CreatorCampaignDay = { reportingDate, observedAt: null, coverage: "unavailable", campaigns: [] };
   if (!record(raw) || raw.reportingDate !== reportingDate || (raw.coverage !== "complete" && raw.coverage !== "partial") ||
@@ -190,14 +192,33 @@ function verifyCampaignDay(raw: unknown, now: Date): CreatorCampaignDay {
   }
   campaigns.sort((a, b) => Number(b.operationStatus === "ENABLE") - Number(a.operationStatus === "ENABLE") ||
     b.campaignId.length - a.campaignId.length || b.campaignId.localeCompare(a.campaignId));
-  return { reportingDate, observedAt: raw.observedAt, coverage: raw.coverage, campaigns };
+  const result: CreatorCampaignDay = { reportingDate, observedAt: raw.observedAt, coverage: raw.coverage, campaigns };
+  // This separate display-only list never enters campaign selection, totals or
+  // write eligibility. A malformed extension must not blank verified own rows.
+  if (includeReadOnly && raw.readOnlyCampaigns !== undefined) {
+    const foreign = raw.readOnlyCampaigns;
+    const readOnlyCampaigns: CreatorReadOnlyCampaignDayRow[] = [];
+    let valid = Array.isArray(foreign) && foreign.length <= CREATOR_DAY_MAX_READ_ONLY_ROWS;
+    if (valid) for (const item of foreign as unknown[]) {
+      if (!record(item) || typeof item.campaignId !== "string" || !/^[1-9]\d{5,30}$/.test(item.campaignId) || seen.has(item.campaignId) ||
+        item.kind !== "creator" || item.reason !== "DIFFERENT_CREATOR_IDENTITY" ||
+        (item.operationStatus !== "ENABLE" && item.operationStatus !== "DISABLE" && item.operationStatus !== "DELETE")) { valid = false; break; }
+      const name = typeof item.campaignName === "string" ? item.campaignName.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "").slice(0, 160).trim() : "";
+      seen.add(item.campaignId);
+      readOnlyCampaigns.push({ campaignId: item.campaignId, campaignName: name || "แคมเปญ Creator", operationStatus: item.operationStatus,
+        kind: "creator", reason: "DIFFERENT_CREATOR_IDENTITY" });
+    }
+    if (valid) result.readOnlyCampaigns = readOnlyCampaigns;
+    else result.coverage = "partial";
+  }
+  return result;
 }
 
 export function createAutomationRouter({ viewerIds, discoveryOperatorIds, liveDiscovery, monitor, readSnapshot, readPerformance, readCampaignDay, readUsername, configuredExtraClients, verifiedExtras,
   pendingReason, now = () => new Date() }: AutomationRouteDependencies) {
   const router = Router();
   let windowStart = -Infinity;
-  const viewerRequests = new Map<number, number>();
+  const allowRead = createAutomationReadLimit();
   const enrollRequests = new Map<number, number>(), enrollInFlight = new Set<number>();
   const registry = () => createAutomationReadRegistry({ extraConfig: configuredExtraClients?.(),
     ppan: { readSnapshot, readPerformance, readCampaignDay, readUsername }, verifiedExtras: verifiedExtras?.(), pendingReason });
@@ -226,14 +247,12 @@ export function createAutomationRouter({ viewerIds, discoveryOperatorIds, liveDi
       return;
     }
     const time = now().getTime();
-    if (time < windowStart || time - windowStart >= VIEWER_WINDOW_MS) { windowStart = time; viewerRequests.clear(); enrollRequests.clear(); }
-    if (viewerRequests.size >= MAX_VIEWERS) for (const id of viewerRequests.keys()) if (!allowed.has(id)) viewerRequests.delete(id);
-    const count = (viewerRequests.get(viewer) ?? 0) + 1;
-    if (count > VIEWER_REQUEST_LIMIT) {
+    if (time < windowStart || time - windowStart >= VIEWER_WINDOW_MS) { windowStart = time; enrollRequests.clear(); }
+    if (enrollRequests.size >= MAX_VIEWERS) for (const id of enrollRequests.keys()) if (!allowed.has(id)) enrollRequests.delete(id);
+    if (!allowRead(viewer, allowed, req.method, req.path, time)) {
       res.set("Retry-After", "60").status(429).json({ error: { code: "AUTOMATION_RATE_LIMITED", message: "รอสักครู่ก่อนโหลด Automation อีกครั้ง" } });
       return;
     }
-    viewerRequests.set(viewer, count);
     next();
   });
 
@@ -345,6 +364,11 @@ export function createAutomationRouter({ viewerIds, discoveryOperatorIds, liveDi
       if (error instanceof CreatorReadError && error.code === "CREATOR_IDENTITY_BINDING_UNVERIFIED") {
         return { view: null, accessReason: "identity-unverified" };
       }
+      if (error instanceof CreatorReadError && error.code === "MULTIPLE_ENABLED_CAMPAIGNS_REVIEW_REQUIRED") {
+        // The overview cannot choose a write target. The independent daily
+        // listing is still eligible to show validated campaign rows.
+        return { view: null, accessReason: "upstream-unavailable", campaignReviewRequired: true };
+      }
       return { view: null, accessReason: "upstream-unavailable" };
     }
   }
@@ -353,12 +377,13 @@ export function createAutomationRouter({ viewerIds, discoveryOperatorIds, liveDi
     try {
       if (!fixedGet(req, res)) return;
       const clients = await Promise.all((await requestRegistry(req)).map(async entry => {
-        const [{ view, accessReason }, tiktokUsername] = await Promise.all([observe(entry),
+        const [{ view, accessReason, campaignReviewRequired }, tiktokUsername] = await Promise.all([observe(entry),
           Promise.resolve().then(() => entry.adapter?.readUsername?.()).then(verifiedTikTokUsername).catch(() => null)]);
         return { ...entry.creator, tiktokAccountIdVerified: entry.creator.clientId === PPAN_AUTOMATION_CREATOR.clientId ||
           ("monitoringOnly" in entry.creator && entry.creator.tiktokAccountId !== null),
           tiktokUsername,
           access: view ? "verified" : "unavailable", ...(accessReason ? { accessReason } : {}),
+          ...(campaignReviewRequired ? { campaignReviewRequired } : {}),
           observedAt: view?.observedAt ?? null, reportingDate: view?.reportingDate ?? null,
           campaign: view?.campaign ?? null, capMinor: null, actions: ACTIONS };
       }));
@@ -402,7 +427,8 @@ export function createAutomationRouter({ viewerIds, discoveryOperatorIds, liveDi
       let raw: unknown;
       try { raw = await entry.adapter?.readCampaignDay?.(); } catch { /* Do not expose provider or credential errors. */ }
       const checked = now();
-      res.json({ schemaVersion: 1, checkedAt: checked.toISOString(), clientId, ...verifyCampaignDay(raw, checked) });
+      const maySeeReadOnly = req.user?.role === "admin" && parseAutomationViewerIds(discoveryOperatorIds?.()).has(req.user.sub);
+      res.json({ schemaVersion: 1, checkedAt: checked.toISOString(), clientId, ...verifyCampaignDay(raw, checked, maySeeReadOnly) });
     } catch (error) { next(error); }
   });
 

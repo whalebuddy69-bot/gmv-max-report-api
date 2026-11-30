@@ -9,7 +9,7 @@ vi.mock("../services/auth.service", async importOriginal => ({
 }));
 
 import { AuthError } from "../services/auth.service";
-import { CREATOR_BINDING } from "../services/creatorRead.service";
+import { CREATOR_BINDING, CreatorReadError } from "../services/creatorRead.service";
 import type { AutomationCreatorReadAdapter, AutomationPerformanceScope } from "../services/creatorAutomationRegistry.service";
 import { createAutomationRouter, parseAutomationViewerIds } from "./automation.route";
 
@@ -212,6 +212,62 @@ describe("private Creator Automation read routes", () => {
     const res = await fetch(`${h.url}/campaigns/${EXTRA.clientId}`, { headers: OWNER_HEADER });
     expect(await res.json()).toMatchObject({ clientId: EXTRA.clientId, reportingDate: REPORTING_DATE, coverage: "unavailable", observedAt: null, campaigns: [] });
     expect(h.readCampaignDay).not.toHaveBeenCalled();
+  });
+
+  const ownDayRow = { campaignId: FAKE_CAMPAIGN_ID, campaignName: "Owned", operationStatus: "ENABLE", dailyBudgetMinor: 10000,
+    targetRoi: 2, spendMinor: null, gmvMinor: null, activityToday: false, scheduleStartAt: null, scheduleEndAt: null };
+  const foreignDayRow = { campaignId: "1883209196419249", campaignName: "Other verified BC", operationStatus: "ENABLE",
+    kind: "creator", reason: "DIFFERENT_CREATOR_IDENTITY" };
+  const dayWithForeign = (readOnlyCampaigns: unknown) => ({ reportingDate: REPORTING_DATE, observedAt: OBSERVED_AT,
+    coverage: "complete", campaigns: [ownDayRow], readOnlyCampaigns });
+
+  it("exposes only a sanitized separate label list to an existing admin discovery operator, never to normal viewers", async () => {
+    const h = await start({ viewerIds: "27,42", discoveryOperatorIds: "42", campaignDay: async () => dayWithForeign([
+      { ...foreignDayRow, campaignName: "Other\u0000 verified BC", identity_id: PRIVATE_MARKER, advertiserId: PRIVATE_MARKER,
+        dailyBudgetMinor: 999999, spendMinor: 99999, targetRoi: 999, actions: { increaseBudget: true } },
+    ]) });
+    const path = `${h.url}/campaigns/punpan_020`;
+    const viewer = await (await fetch(path, { headers: OWNER_HEADER })).json();
+    expect(viewer.campaigns).toHaveLength(1); expect(viewer.readOnlyCampaigns).toBeUndefined();
+    const response = await fetch(path, { headers: { Authorization: "Bearer fixture-admin" } });
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const raw = await response.text(), value = JSON.parse(raw);
+    expect(value.readOnlyCampaigns).toEqual([foreignDayRow]); expect(value.campaigns).toHaveLength(1);
+    expect(raw).not.toContain(PRIVATE_MARKER); expect(Object.keys(value.readOnlyCampaigns[0]).sort()).toEqual([
+      "campaignId", "campaignName", "kind", "operationStatus", "reason",
+    ]);
+    expect(h.readSnapshot).not.toHaveBeenCalled();
+  });
+
+  it.each(["fixture-owner", "fixture-admin"])("does not expose foreign identity labels when %s lacks either admin role or discovery grant", async token => {
+    const h = await start({ viewerIds: "27,42", discoveryOperatorIds: "27", campaignDay: async () => dayWithForeign([foreignDayRow]) });
+    const value = await (await fetch(`${h.url}/campaigns/punpan_020`, { headers: { Authorization: `Bearer ${token}` } })).json();
+    expect(value.campaigns).toHaveLength(1); expect(value.readOnlyCampaigns).toBeUndefined();
+  });
+
+  it.each([
+    ["Shop", [{ ...foreignDayRow, kind: "shop" }]],
+    ["unknown reason", [{ ...foreignDayRow, reason: "UNVERIFIED" }]],
+    ["invalid ID", [{ ...foreignDayRow, campaignId: "../another" }]],
+    ["own collision", [{ ...foreignDayRow, campaignId: FAKE_CAMPAIGN_ID }]],
+    ["foreign duplicate", [foreignDayRow, foreignDayRow]],
+    ["overflow", Array.from({ length: 11 }, (_, index) => ({ ...foreignDayRow, campaignId: String(9500000000000 + index) }))],
+    ["not array", { ...foreignDayRow }],
+  ] as const)("drops a malformed %s extension without blanking or promoting verified own campaign rows", async (_case, extension) => {
+    const h = await start({ viewerIds: "42", discoveryOperatorIds: "42", campaignDay: async () => dayWithForeign(extension) });
+    const value = await (await fetch(`${h.url}/campaigns/punpan_020`, { headers: { Authorization: "Bearer fixture-admin" } })).json();
+    expect(value).toMatchObject({ coverage: "partial", campaigns: [{ campaignId: FAKE_CAMPAIGN_ID, campaignName: "Owned" }] });
+    expect(value.readOnlyCampaigns).toBeUndefined();
+  });
+
+  it("labels ambiguous campaign selection as a review without inventing a current target or preventing independent daily reads", async () => {
+    const h = await start({ snapshot: async () => { throw new CreatorReadError("MULTIPLE_ENABLED_CAMPAIGNS_REVIEW_REQUIRED"); },
+      campaignDay: async () => ({ reportingDate: REPORTING_DATE, observedAt: OBSERVED_AT, coverage: "complete", campaigns: [ownDayRow] }) });
+    const overview = await (await fetch(`${h.url}/overview`, { headers: OWNER_HEADER })).json();
+    expect(overview.clients[0]).toMatchObject({ campaignReviewRequired: true, access: "unavailable", accessReason: "upstream-unavailable",
+      campaign: null, actions: { start: false, pause: false, increaseBudget: false, decreaseBudget: false, auto: false } });
+    const day = await (await fetch(`${h.url}/campaigns/punpan_020`, { headers: OWNER_HEADER })).json();
+    expect(day).toMatchObject({ coverage: "complete", campaigns: [{ campaignId: FAKE_CAMPAIGN_ID }] });
   });
 
   it("drops stale or wrong-day observations instead of showing yesterday's campaign as current", async () => {

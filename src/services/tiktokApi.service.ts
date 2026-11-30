@@ -146,8 +146,19 @@ function isAuthError(code: number, message: string): boolean {
 }
 
 function isRateLimitError(code: number, message: string): boolean {
+  // Invalid report parameters are final (or handled by metric negotiation), not
+  // a reason to back off even when an unsupported metric mentions frequency.
+  if (code === 40002) return false;
   if (code === 40016 || code === 51021) return true;
+  if (code === 40000 && /^request too frequent\.?$/i.test(message.trim())) return true;
   return /rate limit|too many request|qps|qpm|frequenc/i.test(message);
+}
+
+function isTransientReportError(path: string, code: number, message: string): boolean {
+  // This exact read-only report failure is transient in otherwise successful
+  // runs. Do not extend retries to permission errors, other 52404 messages, or
+  // unrelated endpoints; each retry repeats only the same report page.
+  return path === "/gmv_max/report/get/" && code === 52404 && /^internal error\.?$/i.test(message.trim());
 }
 
 function isRetryableTransportError(err: AxiosError): boolean {
@@ -229,6 +240,13 @@ export class TikTokApiService {
           continue;
         }
 
+        if (isTransientReportError(path, body.code, body.message) && attempt < config.tiktok.maxRetries) {
+          const delay = backoffDelayMs(attempt);
+          logger.warn("TikTok report temporarily unavailable, retrying", { path, attempt, delay, code: body.code });
+          await sleep(delay);
+          continue;
+        }
+
         throw new TikTokApiError(path, body.code, body.message, body.request_id);
       } catch (err) {
         // Deliberate errors are final; only transport-level trouble is worth retrying.
@@ -246,6 +264,12 @@ export class TikTokApiService {
           if (isRateLimitError(body.code, body.message) && attempt < config.tiktok.maxRetries) {
             const delay = rateLimitDelayMs(attempt);
             logger.warn("TikTok rate limited, backing off", { path, attempt, delay, message: body.message });
+            await sleep(delay);
+            continue;
+          }
+          if (isTransientReportError(path, body.code, body.message) && attempt < config.tiktok.maxRetries) {
+            const delay = backoffDelayMs(attempt);
+            logger.warn("TikTok report temporarily unavailable, retrying", { path, attempt, delay, code: body.code });
             await sleep(delay);
             continue;
           }
