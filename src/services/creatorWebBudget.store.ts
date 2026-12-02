@@ -4,9 +4,9 @@ import {
 } from "./creatorWebBudget.service";
 import { PPAN_CAMPAIGN_ACTION_FENCE_SQL, PPAN_CAMPAIGN_BUDGET_LOCK_SQL, PPAN_CAMPAIGN_OPERATIONS } from "./creatorCampaignActions.store";
 import type { CreatorBudgetScope } from "./creatorBudgetScope";
-import { CREATOR_BUDGET_HANDOFF_SCHEMA_SQL, CREATOR_BUDGET_HANDOFF_TABLE } from "./creatorBudgetHandoff.store";
-import { CREATOR_BUDGET_RECOVERY_CLIENT, creatorBudgetRecoveryCandidateAllowedSql,
-  creatorBudgetRecoveryQuarantinedWriterSql, ensureCreatorBudgetRecoveryWriterSchema } from "./creatorBudgetRecovery.store";
+import { CREATOR_BUDGET_HANDOFF_SCHEMA_SQL, CREATOR_BUDGET_HANDOFF_TABLE, CREATOR_BUDGET_MYU_HANDOFF_CAMPAIGNS } from "./creatorBudgetHandoff.store";
+import { CREATOR_BUDGET_MYU_RECOVERY_CLIENT, CREATOR_BUDGET_MYU_RECOVERY_TABLE, creatorBudgetRecoveryCandidateAllowedSql,
+  creatorBudgetRecoveryQuarantinedWriterSql, ensureCreatorBudgetRecoveryWriterSchema, isCreatorBudgetRecoveryClient } from "./creatorBudgetRecovery.store";
 
 export type CreatorWebBudgetLedgerClient = CreatorBudgetScope;
 const PPAN_LEDGER = { clientId: "punpan_020", table: "creator_web_budget_operations", fence: "creator_web_budget_one_active_fence" } as const;
@@ -121,6 +121,7 @@ function operation(row: Record<string, unknown>, expectedClientId: CreatorWebBud
 export function createCreatorWebBudgetStore(database: CreatorWebBudgetDatabase, clientId: CreatorWebBudgetLedgerClient = "punpan_020"): WebBudgetStore & { ensureSchema(): Promise<void> } {
   const scope = ledgerScope(clientId);
   const { table } = scope;
+  const recoveryClient = isCreatorBudgetRecoveryClient(clientId) ? clientId : null;
   async function campaignActionFenced(runner: QueryRunner, reserve: boolean) {
     if (clientId !== "punpan_020") return false;
     if (reserve) await runner.query(PPAN_CAMPAIGN_BUDGET_LOCK_SQL);
@@ -155,20 +156,20 @@ export function createCreatorWebBudgetStore(database: CreatorWebBudgetDatabase, 
     async ensureSchema() { await run(async runner => {
       await runner.query(schemaSql(scope));
       await runner.query(CREATOR_BUDGET_HANDOFF_SCHEMA_SQL);
-      if (clientId === CREATOR_BUDGET_RECOVERY_CLIENT) await ensureCreatorBudgetRecoveryWriterSchema(runner);
+      if (recoveryClient) await ensureCreatorBudgetRecoveryWriterSchema(runner, recoveryClient);
     }); },
     async create(value) {
       await run(async runner => {
         const inserted = await runner.query(`INSERT INTO ${table}
           (operation_id,owner_id,mode,campaign_id,reporting_date,current_budget_minor,target_budget_minor,
             projected_client_spend_minor,policy_revision,campaign_cap_minor,client_daily_cap_minor,cap_read_at,fingerprint,expires_at,source)
-          ${clientId === CREATOR_BUDGET_RECOVERY_CLIENT ? `SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15
-            WHERE ${creatorBudgetRecoveryCandidateAllowedSql("$4::text")} RETURNING operation_id` :
+          ${recoveryClient ? `SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15
+            WHERE ${creatorBudgetRecoveryCandidateAllowedSql("$4::text", recoveryClient)} RETURNING operation_id` :
           "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)"}`,
         [value.operationId, value.ownerId, value.mode, value.campaignId, value.reportingDate,
           value.currentBudgetMinor, value.targetBudgetMinor, value.projectedClientSpendMinor,
           value.cap.revision, value.cap.campaignCapMinor, value.cap.clientDailyCapMinor, value.cap.readAt, value.fingerprint, value.expiresAt, value.source ?? "manual"]);
-        if (clientId === CREATOR_BUDGET_RECOVERY_CLIENT && rows(inserted).length !== 1) throw new Error("CREATOR_BUDGET_RECOVERY_CAMPAIGN_RESTRICTED");
+        if (recoveryClient && rows(inserted).length !== 1) throw new Error("CREATOR_BUDGET_RECOVERY_CAMPAIGN_RESTRICTED");
       });
     },
     async get(ownerId, operationId) {
@@ -179,12 +180,12 @@ export function createCreatorWebBudgetStore(database: CreatorWebBudgetDatabase, 
     },
     async hasFence(campaignId?: string) {
       return await run(async runner => await campaignActionFenced(runner, false) ||
-        (clientId === CREATOR_BUDGET_RECOVERY_CLIENT && rows(await runner.query(`SELECT 1 WHERE NOT ${creatorBudgetRecoveryCandidateAllowedSql("$1::text")}`,
+        (recoveryClient && rows(await runner.query(`SELECT 1 WHERE NOT ${creatorBudgetRecoveryCandidateAllowedSql("$1::text", recoveryClient)}`,
           [campaignId ?? null])).length > 0) || rows(await runner.query(`SELECT 1 FROM ${table} w
-        WHERE client_id=$1 AND ((status='OUTCOME_UNKNOWN' ${clientId === CREATOR_BUDGET_RECOVERY_CLIENT ?
-          `AND NOT ${creatorBudgetRecoveryQuarantinedWriterSql("w", "$2::text")}` : ""}) OR
+        WHERE client_id=$1 AND ((status='OUTCOME_UNKNOWN' ${recoveryClient ?
+          `AND NOT ${creatorBudgetRecoveryQuarantinedWriterSql("w", "$2::text", recoveryClient)}` : ""}) OR
           (status='PROCESSING' AND (mode='live' OR expires_at > clock_timestamp()))) LIMIT 1`,
-        clientId === CREATOR_BUDGET_RECOVERY_CLIENT ? [clientId, campaignId ?? null] : [clientId])).length > 0) !== false;
+        recoveryClient ? [clientId, campaignId ?? null] : [clientId])).length > 0) !== false;
     },
     async reserve(ownerId, operationId, mode) {
       return run(async runner => {
@@ -196,9 +197,9 @@ export function createCreatorWebBudgetStore(database: CreatorWebBudgetDatabase, 
           SET status='PROCESSING', reason='SEND_FENCE_COMMITTED', reserved_at=clock_timestamp(), updated_at=clock_timestamp()
           WHERE client_id=$4 AND owner_id=$1 AND operation_id=$2 AND mode=$3 AND status='PREPARED'
             AND expires_at > clock_timestamp()
-            ${clientId === CREATOR_BUDGET_RECOVERY_CLIENT ? `AND ${creatorBudgetRecoveryCandidateAllowedSql("campaign_id")}
+            ${recoveryClient ? `AND ${creatorBudgetRecoveryCandidateAllowedSql("campaign_id", recoveryClient)}
               AND NOT EXISTS(SELECT 1 FROM ${table} w WHERE w.client_id=$4 AND w.status='OUTCOME_UNKNOWN'
-                AND NOT ${creatorBudgetRecoveryQuarantinedWriterSql("w", `${table}.campaign_id`)})` : ""}
+                AND NOT ${creatorBudgetRecoveryQuarantinedWriterSql("w", `${table}.campaign_id`, recoveryClient)})` : ""}
           RETURNING *`, [ownerId, operationId, mode, clientId]));
         return matched.length === 1 ? operation(matched[0], clientId) : null;
       }, true);
@@ -210,12 +211,24 @@ export function createCreatorWebBudgetStore(database: CreatorWebBudgetDatabase, 
           AND expires_at>clock_timestamp() FOR UPDATE`,[ownerId,operationId,clientId]));
         if (found.length !== 1) return false;
         const row = found[0];
-        if (cancellationCampaignId !== undefined && (clientId !== CREATOR_BUDGET_RECOVERY_CLIENT ||
+        if (cancellationCampaignId !== undefined && (!recoveryClient ||
           cancellationCampaignId !== row.campaign_id)) return false;
+        if (clientId === CREATOR_BUDGET_MYU_RECOVERY_CLIENT) {
+          const audit = rows(await runner.query(`SELECT new_campaign_id,status FROM ${CREATOR_BUDGET_MYU_RECOVERY_TABLE} WHERE client_id=$1`, [clientId]));
+          // When quarantine exists the intent MUST carry its exact proven
+          // successor, and a normal pre-recovery result carries no candidate.
+          if (audit.length === 0 ? cancellationCampaignId !== undefined :
+            audit.length !== 1 || audit[0].status !== "QUARANTINED" || audit[0].new_campaign_id !== cancellationCampaignId) return false;
+        }
         const inserted = rows(await runner.query(`INSERT INTO ${CREATOR_BUDGET_HANDOFF_TABLE}
           (client_id,operation_id,owner_id,policy_revision,cancellation_campaign_id)
           VALUES($1,$2,$3,$4,$5) ON CONFLICT(client_id,operation_id) DO NOTHING RETURNING operation_id`,
-        [clientId,operationId,ownerId,row.policy_revision,cancellationCampaignId ?? null]));
+        [clientId,operationId,ownerId,row.policy_revision,clientId === CREATOR_BUDGET_MYU_RECOVERY_CLIENT ? null : cancellationCampaignId ?? null]));
+        if (inserted.length === 1 && clientId === CREATOR_BUDGET_MYU_RECOVERY_CLIENT && cancellationCampaignId !== undefined) {
+          const pinned = rows(await runner.query(`INSERT INTO ${CREATOR_BUDGET_MYU_HANDOFF_CAMPAIGNS}
+            (client_id,operation_id,campaign_id) VALUES($1,$2,$3) RETURNING operation_id`, [clientId,operationId,cancellationCampaignId]));
+          if (pinned.length !== 1) throw new Error("CREATOR_BUDGET_MYU_HANDOFF_FAILED");
+        }
         return inserted.length === 1;
       }) === true;
     },

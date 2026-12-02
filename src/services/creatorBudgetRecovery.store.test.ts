@@ -4,8 +4,11 @@ import { PGlite } from "@electric-sql/pglite";
 import { types as pgTypes } from "pg";
 import { createCreatorWebBudgetStore } from "./creatorWebBudget.store";
 import { createCreatorContinuousAutoBudgetStore, type CreatorContinuousAutoBudgetArmInput } from "./creatorContinuousAutoBudget.store";
-import { CREATOR_BUDGET_RECOVERY_ADVERTISER, createCreatorBudgetRecoveryStore, type CreatorBudgetRecoveryEvidence,
-  type CreatorBudgetRecoveryReceipt, type CreatorBudgetRecoveryRequest } from "./creatorBudgetRecovery.store";
+import { CREATOR_BUDGET_RECOVERY_ADVERTISER, CREATOR_BUDGET_MYU_RECOVERY_ADVERTISER, CREATOR_BUDGET_MYU_RECOVERY_OLD_CAMPAIGN,
+  CREATOR_BUDGET_MYU_RECOVERY_OLD_OPERATION, CREATOR_BUDGET_MYU_RECOVERY_TABLE, createCreatorBudgetRecoveryStore,
+  type CreatorBudgetRecoveryClient, type CreatorBudgetRecoveryEvidence, type CreatorBudgetRecoveryReceipt,
+  type CreatorBudgetRecoveryRequest } from "./creatorBudgetRecovery.store";
+import { createCreatorBudgetHandoffStore } from "./creatorBudgetHandoff.store";
 import type { WebBudgetProposal } from "./creatorWebBudget.service";
 
 const WRITER = "creator_web_budget_bubpa_shop189_operations", SESSION = "creator_bubpa_cauto_auto_budget_sessions";
@@ -13,13 +16,17 @@ const OLD = "1881580307345762", NEW = "1881670184981538", OWNER = 27, ACTOR = OW
 const BEFORE = "a".repeat(64), SETTINGS = "b".repeat(64), NON_ROI = "c".repeat(64);
 const dbs: PGlite[] = [];
 afterEach(async () => { for (const db of dbs.splice(0)) await db.close(); });
-async function fixture() {
+async function fixture(clientId: CreatorBudgetRecoveryClient = "bubpa_shop189") {
+  const isMyu = clientId === "myushop4";
+  const writerTable = isMyu ? "creator_web_budget_myushop4_operations" : WRITER;
+  const sessionTable = isMyu ? "creator_myu_cauto_auto_budget_sessions" : SESSION;
+  const oldCampaignId = isMyu ? CREATOR_BUDGET_MYU_RECOVERY_OLD_CAMPAIGN : OLD;
   const db = new PGlite(); dbs.push(db); const now = new Date(), at = now.toISOString();
   const indexMetadataQueries: string[] = [];
   let failSessionAnnotation = false;
   const database = { createQueryRunner: () => ({ connect: async () => undefined, release: async () => undefined,
     query: async (sql: string, params?: unknown[]) => {
-      if (failSessionAnnotation && sql.includes(`UPDATE ${SESSION} SET quarantined_by_recovery_id`)) throw new Error("injected local transaction failure");
+      if (failSessionAnnotation && sql.includes(`UPDATE ${sessionTable} SET quarantined_by_recovery_id`)) throw new Error("injected local transaction failure");
       if (sql.includes("CREATE TABLE")) { await db.exec(sql); return []; }
       const result = await db.query(sql, params);
       if (sql.includes("FROM pg_index i JOIN pg_class") && sql.includes(") AS columns,")) {
@@ -35,14 +42,15 @@ async function fixture() {
       }
       return sql.trimStart().startsWith("UPDATE") ? [result.rows, result.affectedRows ?? 0] : result.rows;
     } }) };
-  const writer = createCreatorWebBudgetStore(database, "bubpa_shop189"), sessions = createCreatorContinuousAutoBudgetStore(database, "bubpa_shop189");
+  const writer = createCreatorWebBudgetStore(database, clientId), sessions = createCreatorContinuousAutoBudgetStore(database, clientId);
   await writer.ensureSchema(); await sessions.ensureSchema();
-  const proposal = (campaignId = OLD): WebBudgetProposal => ({ operationId: randomUUID(), ownerId: OWNER, mode: "live", source: "auto", campaignId,
+  const proposal = (campaignId = oldCampaignId): WebBudgetProposal => ({ operationId: randomUUID(), ownerId: OWNER, mode: "live", source: "auto", campaignId,
     reportingDate: at.slice(0, 10), currentBudgetMinor: 240_000, targetBudgetMinor: 288_000, projectedClientSpendMinor: 288_000,
     cap: { revision: 1, campaignCapMinor: 1_000_000, clientDailyCapMinor: 1_000_000, locked: false, readAt: at },
     fingerprint: BEFORE, expiresAt: new Date(now.getTime() + 120_000).toISOString() });
-  const old = proposal(); await writer.create(old);
-  const arm = (campaignId = OLD, fingerprint = BEFORE): CreatorContinuousAutoBudgetArmInput => ({ sessionId: randomUUID(), ownerId: OWNER, campaignId,
+  const old = proposal(); if (isMyu) old.operationId = CREATOR_BUDGET_MYU_RECOVERY_OLD_OPERATION;
+  await writer.create(old);
+  const arm = (campaignId = oldCampaignId, fingerprint = BEFORE): CreatorContinuousAutoBudgetArmInput => ({ sessionId: randomUUID(), ownerId: OWNER, campaignId,
     policyRevision: 1, baselineBudgetMinor: 240_000, baselineFingerprint: fingerprint, liveSessionId: "90000000000001", nativeAutoOffAttested: true,
     noConcurrentChangesAttested: true, evidenceMode: "verified-room-spend-trend", autoDetectLive: true, keepAutoAcrossRooms: true,
     lastBoundRoomStartedAt: new Date(now.getTime() - 60_000).toISOString(), baselineSettingsFingerprint: SETTINGS, baselineNonRoiSettingsFingerprint: NON_ROI });
@@ -50,17 +58,17 @@ async function fixture() {
   await sessions.reserve(active, old.operationId, old.targetBudgetMinor, "ceil-baht"); await writer.reserve(OWNER, old.operationId, "live");
   await writer.finish(OWNER, old.operationId, { status: "OUTCOME_UNKNOWN", observedBudgetMinor: null, reason: "READBACK_UNVERIFIED" });
   await sessions.markUnknown(active, old.operationId); await sessions.stop(OWNER, active.sessionId);
-  const recovery = createCreatorBudgetRecoveryStore(database, () => now);
-  const request: CreatorBudgetRecoveryRequest = { recoveryId: randomUUID(), oldOperationId: old.operationId, oldCampaignId: OLD, newCampaignId: NEW, acknowledgedUnknown: true };
-  const evidence: CreatorBudgetRecoveryEvidence = { clientId: "bubpa_shop189", advertiserId: CREATOR_BUDGET_RECOVERY_ADVERTISER, identityFingerprint: "d".repeat(64),
-    observedAt: at, oldCampaignId: OLD, oldOperationStatus: "DISABLE", oldListOperationStatus: "DISABLE", oldBudgetMinor: 240_000,
+  const recovery = createCreatorBudgetRecoveryStore(database, () => now, clientId);
+  const request: CreatorBudgetRecoveryRequest = { recoveryId: randomUUID(), oldOperationId: old.operationId, oldCampaignId, newCampaignId: NEW, acknowledgedUnknown: true };
+  const evidence: CreatorBudgetRecoveryEvidence = { clientId, advertiserId: isMyu ? CREATOR_BUDGET_MYU_RECOVERY_ADVERTISER : CREATOR_BUDGET_RECOVERY_ADVERTISER,
+    identityFingerprint: "d".repeat(64), observedAt: at, oldCampaignId, oldOperationStatus: "DISABLE", oldListOperationStatus: "DISABLE", oldBudgetMinor: 240_000,
     newCampaignId: NEW, newOperationStatus: "ENABLE", newListOperationStatus: "ENABLE", soleEnabledCampaignId: NEW, newBudgetMinor: 200_000,
     newFingerprint: "e".repeat(64), newSettingsFingerprint: "f".repeat(64), newNonRoiSettingsFingerprint: NON_ROI,
     newScheduleStartAt: new Date(now.getTime() - 120_000).toISOString(), newScheduleEndAt: null, nativeAutoState: "UNKNOWN" };
-  const receipt: CreatorBudgetRecoveryReceipt = { schemaVersion: 1, clientId: "bubpa_shop189", recoveryId: request.recoveryId,
-    oldOperationId: old.operationId, oldCampaignId: OLD, newCampaignId: NEW, status: "QUARANTINED", historicalOutcome: "OUTCOME_UNKNOWN", locked: false };
-  const snapshot = async () => ({ writer: (await db.query(`SELECT * FROM ${WRITER} WHERE operation_id=$1`, [old.operationId])).rows[0],
-    session: (await db.query(`SELECT * FROM ${SESSION} WHERE session_id=$1`, [active.sessionId])).rows[0] });
+  const receipt: CreatorBudgetRecoveryReceipt = { schemaVersion: 1, clientId, recoveryId: request.recoveryId,
+    oldOperationId: old.operationId, oldCampaignId, newCampaignId: NEW, status: "QUARANTINED", historicalOutcome: "OUTCOME_UNKNOWN", locked: false };
+  const snapshot = async () => ({ writer: (await db.query(`SELECT * FROM ${writerTable} WHERE operation_id=$1`, [old.operationId])).rows[0],
+    session: (await db.query(`SELECT * FROM ${sessionTable} WHERE session_id=$1`, [active.sessionId])).rows[0] });
   const complete = async () => { await recovery.stage(ACTOR, request, evidence); return recovery.finalize(request.recoveryId, receipt, evidence); };
   return { db, database, writer, sessions, recovery, proposal, arm, old, active, request, evidence, receipt, snapshot, complete,
     indexMetadataQueries,
@@ -196,13 +204,67 @@ describe("Bubpa audited different-campaign UNKNOWN quarantine", () => {
   });
   it("does not migrate or relax another creator's writer or session fences", async () => {
     const f = await fixture();
-    const other = createCreatorWebBudgetStore(f.database, "myushop4"), otherSessions = createCreatorContinuousAutoBudgetStore(f.database, "myushop4");
+    const other = createCreatorWebBudgetStore(f.database, "koolkool888"), otherSessions = createCreatorContinuousAutoBudgetStore(f.database, "koolkool888");
     await other.ensureSchema(); await otherSessions.ensureSchema();
     const proposal = { ...f.proposal(), operationId: randomUUID() }; await other.create(proposal); await other.reserve(OWNER, proposal.operationId, "live");
     await other.finish(OWNER, proposal.operationId, { status: "OUTCOME_UNKNOWN", observedBudgetMinor: null, reason: "READBACK_UNVERIFIED" });
     await f.complete();
     expect(await other.hasFence(NEW)).toBe(true);
-    expect((await f.db.query("SELECT 1 FROM information_schema.columns WHERE table_name='creator_web_budget_myushop4_operations' AND column_name='quarantined_by_recovery_id'")).rows).toHaveLength(0);
-    expect((await f.db.query("SELECT 1 FROM information_schema.columns WHERE table_name='creator_myu_cauto_auto_budget_sessions' AND column_name='quarantined_by_recovery_id'")).rows).toHaveLength(0);
+    expect((await f.db.query("SELECT 1 FROM information_schema.columns WHERE table_name='creator_web_budget_koolkool888_operations' AND column_name='quarantined_by_recovery_id'")).rows).toHaveLength(0);
+    expect((await f.db.query("SELECT 1 FROM information_schema.columns WHERE table_name='creator_kool_cauto_auto_budget_sessions' AND column_name='quarantined_by_recovery_id'")).rows).toHaveLength(0);
+  });
+});
+
+describe("Myushop4 exact historical UNKNOWN quarantine", () => {
+  it("keeps the exact original outcome and write fence until both annotations commit, then allows only the proven successor", async () => {
+    const f = await fixture("myushop4"), before = await f.snapshot();
+    expect(await f.recovery.getForOldOperation(f.old.operationId)).toBeNull();
+    expect(await f.recovery.getForOldOperation(randomUUID())).toBeNull();
+    await expect(f.recovery.stage(ACTOR, { ...f.request, oldOperationId: randomUUID() }, f.evidence)).rejects.toThrow("EVIDENCE_UNVERIFIED");
+    await expect(f.recovery.stage(ACTOR, f.request, { ...f.evidence, clientId: "bubpa_shop189" })).rejects.toThrow("EVIDENCE_UNVERIFIED");
+    await f.recovery.stage(ACTOR, f.request, f.evidence);
+    expect(await f.recovery.getForOldOperation(f.old.operationId)).toMatchObject({ status: "STAGED", recoveryId: f.request.recoveryId });
+    expect(await f.writer.hasFence(NEW)).toBe(true);
+    expect(await f.sessions.arm(f.arm(NEW))).toBeNull();
+    await expect(f.recovery.finalize(f.request.recoveryId, { ...f.receipt, clientId: "bubpa_shop189" }, f.evidence)).rejects.toThrow("RECEIPT_UNVERIFIED");
+    await expect(f.recovery.finalize(f.request.recoveryId, { ...f.receipt, locked: true }, f.evidence)).rejects.toThrow("EVIDENCE_UNVERIFIED");
+    await f.recovery.finalize(f.request.recoveryId, f.receipt, f.evidence);
+    expect(await f.recovery.getForOldOperation(f.old.operationId)).toMatchObject({
+      clientId: "myushop4", status: "QUARANTINED", historicalOutcome: "OUTCOME_UNKNOWN", newCampaignId: NEW, recoveryId: f.request.recoveryId,
+    });
+    const after = await f.snapshot();
+    expect(after.writer).toEqual({ ...before.writer, quarantined_by_recovery_id: f.request.recoveryId });
+    expect(after.session).toEqual({ ...before.session, quarantined_by_recovery_id: f.request.recoveryId });
+    expect(await f.writer.hasFence(f.request.oldCampaignId)).toBe(true);
+    expect(await f.writer.hasFence("90000000000013")).toBe(true);
+    await expect(f.writer.create(f.proposal("90000000000013"))).rejects.toMatchObject({ code: "BUDGET_LEDGER_UNAVAILABLE" });
+    expect(await f.sessions.arm(f.arm("90000000000013"))).toBeNull();
+    expect(await f.writer.hasFence(NEW)).toBe(false);
+    const next = f.proposal(NEW); await f.writer.create(next);
+    const resumed = await f.sessions.arm(f.arm(NEW)); expect(resumed?.campaignId).toBe(NEW);
+    await f.sessions.reserve(resumed!, next.operationId, next.targetBudgetMinor, "ceil-baht");
+    await f.writer.reserve(OWNER, next.operationId, "live");
+    expect(await f.writer.markLeaseAttempted(OWNER, next.operationId)).toBe(false);
+    expect(await f.writer.markLeaseAttempted(OWNER, next.operationId, f.request.oldCampaignId)).toBe(false);
+    expect(await f.writer.markLeaseAttempted(OWNER, next.operationId, NEW)).toBe(true);
+    await f.writer.finish(OWNER, next.operationId, { status: "NOT_SENT", observedBudgetMinor: null, reason: "PROOF_RECHECK_FAILED" });
+    const handoffs = createCreatorBudgetHandoffStore(f.database);
+    expect(await handoffs.claim("myushop4", next.operationId)).toMatchObject({ clientId: "myushop4", campaignId: NEW, outcome: "NOT_SENT" });
+    await expect(f.db.query(`UPDATE ${CREATOR_BUDGET_MYU_RECOVERY_TABLE} SET new_campaign_id=$2 WHERE recovery_id=$1`,
+      [f.request.recoveryId, "90000000000013"])).rejects.toThrow("IMMUTABLE");
+    const bubpa = createCreatorWebBudgetStore(f.database, "bubpa_shop189"); await bubpa.ensureSchema();
+    expect(await createCreatorBudgetRecoveryStore(f.database).getForOldOperation(f.old.operationId)).toBeNull();
+    expect(await bubpa.hasFence("90000000000013")).toBe(false);
+  });
+
+  it("keeps the scope fenced if a previously recorded handoff is not acknowledged", async () => {
+    const f = await fixture("myushop4");
+    await f.db.query(`INSERT INTO creator_budget_terminal_handoffs(client_id,operation_id,owner_id,policy_revision,phase,outcome)
+      VALUES('myushop4',$1,$2,1,'PENDING','OUTCOME_UNKNOWN')`, [f.old.operationId, OWNER]);
+    await expect(f.recovery.stage(ACTOR, f.request, f.evidence)).rejects.toThrow("HANDOFF_UNSETTLED");
+    expect(await f.writer.hasFence(NEW)).toBe(true);
+    expect(await f.recovery.getForOldOperation(f.old.operationId)).toBeNull();
+    await f.db.query("UPDATE creator_budget_terminal_handoffs SET phase='ACKED',acknowledged_at=clock_timestamp() WHERE operation_id=$1", [f.old.operationId]);
+    await expect(f.complete()).resolves.toMatchObject({ status: "QUARANTINED" });
   });
 });

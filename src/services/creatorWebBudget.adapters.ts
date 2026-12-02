@@ -5,7 +5,8 @@ import { configuredCreatorScheduledAutoLive, configuredCreatorWebBudgetMode, con
   allowsScheduledCreatorAuto, isExtraCreatorBudgetScope, isVerifiedRoomCreator, LIVE_ROOM_SPEND_TREND, type CreatorBudgetScope } from "./creatorBudgetScope";
 import { createCreatorVerifiedLiveRoomReader } from "./creatorVerifiedLiveRoom.service";
 import { roundedCreatorAutoTarget, type CreatorAutoBudgetRounding } from "./creatorAutoBudgetMoney";
-import type { CreatorBudgetRecoveryLeaseRequest, CreatorBudgetRecoveryReceipt } from "./creatorBudgetRecovery.store";
+import { CREATOR_BUDGET_MYU_RECOVERY_OLD_CAMPAIGN, CREATOR_BUDGET_MYU_RECOVERY_OLD_OPERATION, isCreatorBudgetRecoveryClient,
+  type CreatorBudgetRecoveryClient, type CreatorBudgetRecoveryLeaseRequest, type CreatorBudgetRecoveryReceipt } from "./creatorBudgetRecovery.store";
 import { WEB_BUDGET_MAX_MINOR, WebBudgetError, type WEB_BUDGET_PROVIDER_FAILURE_CODES, type WEB_BUDGET_PRE_SEND_FAILURE_CODES, type WebBudgetAdapters, type WebBudgetContext, type WebBudgetPreArmContext, type WebBudgetRoomEvidence,
   type WebBudgetSource } from "./creatorWebBudget.service";
 
@@ -92,7 +93,7 @@ function policyView(value: Data, now: Date, clientId: PolicyClient = "punpan_020
     value.campaignCapMinor > WEB_BUDGET_MAX_MINOR || value.clientDailyCapMinor > WEB_BUDGET_MAX_MINOR ||
     !fresh(value.readAt, now.getTime(), 15_000) || typeof value.locked !== "boolean") unverified();
   if ((value.writeCampaignId !== undefined || value.recoveryId !== undefined) &&
-    (clientId !== "bubpa_shop189" || typeof value.writeCampaignId !== "string" || !ID.test(value.writeCampaignId) ||
+    (!isCreatorBudgetRecoveryClient(clientId) || typeof value.writeCampaignId !== "string" || !ID.test(value.writeCampaignId) ||
       typeof value.recoveryId !== "string" || !UUID.test(value.recoveryId))) unverified();
   return { revision: value.revision, campaignCapMinor: value.campaignCapMinor,
     clientDailyCapMinor: value.clientDailyCapMinor, readAt: value.readAt, locked: value.locked,
@@ -151,11 +152,21 @@ export async function readPpanAutoLineStatus(operationId: string, fetchImpl = fe
 
 /** Quarantine a proven-disabled campaign's historical uncertainty; never a TikTok write or success notification. */
 export async function quarantineBubpaUnknownLease(input: CreatorBudgetRecoveryLeaseRequest, fetchImpl = fetch, env = process.env): Promise<CreatorBudgetRecoveryReceipt> {
-  if (env.CREATOR_BUDGET_BUBPA_RECOVERY_ENABLED !== "true" || !UUID.test(input.recoveryId) || !UUID.test(input.oldOperationId) ||
+  return quarantineUnknownLease("bubpa_shop189", input, fetchImpl, env);
+}
+export async function quarantineMyuUnknownLease(input: CreatorBudgetRecoveryLeaseRequest, fetchImpl = fetch, env = process.env): Promise<CreatorBudgetRecoveryReceipt> {
+  return quarantineUnknownLease("myushop4", input, fetchImpl, env);
+}
+async function quarantineUnknownLease(clientId: CreatorBudgetRecoveryClient, input: CreatorBudgetRecoveryLeaseRequest,
+  fetchImpl: typeof fetch, env: NodeJS.ProcessEnv): Promise<CreatorBudgetRecoveryReceipt> {
+  const flag = clientId === "myushop4" ? "CREATOR_BUDGET_MYUSHOP4_RECOVERY_ENABLED" : "CREATOR_BUDGET_BUBPA_RECOVERY_ENABLED";
+  if (env[flag] !== "true" || !UUID.test(input.recoveryId) || !UUID.test(input.oldOperationId) ||
     !positive(input.operatorUserId) || !positive(input.revision) || !ID.test(input.oldCampaignId) || !ID.test(input.newCampaignId) ||
-    input.oldCampaignId === input.newCampaignId || input.acknowledgedUnknown !== true) unverified();
-  const raw = await createPolicyRequest({ fetchImpl, env, clientId: "bubpa_shop189" })("/recover-unknown", { ...input });
-  if (raw.schemaVersion !== 1 || raw.clientId !== "bubpa_shop189" || raw.recoveryId !== input.recoveryId ||
+    input.oldCampaignId === input.newCampaignId || input.acknowledgedUnknown !== true ||
+    (clientId === "myushop4" && (input.oldOperationId !== CREATOR_BUDGET_MYU_RECOVERY_OLD_OPERATION ||
+      input.oldCampaignId !== CREATOR_BUDGET_MYU_RECOVERY_OLD_CAMPAIGN))) unverified();
+  const raw = await createPolicyRequest({ fetchImpl, env, clientId })("/recover-unknown", { ...input });
+  if (raw.schemaVersion !== 1 || raw.clientId !== clientId || raw.recoveryId !== input.recoveryId ||
     raw.oldOperationId !== input.oldOperationId || raw.oldCampaignId !== input.oldCampaignId || raw.newCampaignId !== input.newCampaignId ||
     raw.status !== "QUARANTINED" || raw.historicalOutcome !== "OUTCOME_UNKNOWN" || typeof raw.locked !== "boolean") unverified();
   return raw as unknown as CreatorBudgetRecoveryReceipt;
@@ -397,7 +408,7 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
     ...(allowsScheduledCreatorAuto(clientId) ? { readPreArmContext, readScheduledLiveContext, readAutoDetectContext } : {}),
     async acquireLease(operationId, revision, autoBudget, campaignId) {
       if (!UUID.test(operationId) || !positive(revision)) unverified();
-      if (campaignId !== undefined && (clientId !== "bubpa_shop189" || !ID.test(campaignId))) unverified();
+      if (campaignId !== undefined && (!isCreatorBudgetRecoveryClient(clientId) || !ID.test(campaignId))) unverified();
       if (autoBudget) {
         const rounding = autoBudget.rounding;
         if ((rounding !== undefined && (rounding === "ceil-baht" ? !configuredCreatorScheduledAutoLive(env, clientId)
@@ -421,7 +432,7 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
     },
     async cancelNotSent(operationId, revision, campaignId) {
       if (!UUID.test(operationId) || !positive(revision) || (campaignId !== undefined &&
-        (clientId !== "bubpa_shop189" || !ID.test(campaignId)))) unverified();
+        (!isCreatorBudgetRecoveryClient(clientId) || !ID.test(campaignId)))) unverified();
       const raw = await policyRequest("/cancel-not-sent", { operationId, revision, providerNotSent: true,
         ...(campaignId !== undefined ? { campaignId } : {}) });
       if (Object.keys(raw).length !== 6 || raw.schemaVersion !== 1 || raw.clientId !== clientId || raw.operationId !== operationId ||

@@ -277,6 +277,12 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, adapt
     if (currentMode === "disabled") return { ...base, canArm: false, preview: null, blockers: [] };
     try {
       const campaign = await discover();
+      if (clientId === "srihiw" && view === "detect-live" && campaign &&
+        own?.status === "ACTIVE" && own.keepAutoAcrossRooms && campaign !== own.campaignId &&
+        WEB_BUDGET_CAMPAIGN_ID.test(campaign) && WEB_BUDGET_CAMPAIGN_ID.test(own.campaignId)) {
+        return { ...base, canArm: false, preview: null, blockers: ["CAMPAIGN_CHANGED"],
+          campaignChange: { previousCampaignId: own.campaignId, currentCampaignId: campaign } };
+      }
       if (!campaign || (own?.status === "ACTIVE" && own.keepAutoAcrossRooms && campaign !== own.campaignId)) {
         return { ...base, canArm: false, preview: null, blockers: ["CAMPAIGN_NOT_VISIBLE"] };
       }

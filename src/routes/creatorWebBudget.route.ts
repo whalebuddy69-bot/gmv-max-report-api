@@ -10,6 +10,7 @@ import type { createCreatorWebCapAdapters } from "../services/creatorWebBudget.a
 import type { createCreatorAutoBudgetService } from "../services/creatorAutoBudget.service";
 import type { createCreatorContinuousAutoBudgetService } from "../services/creatorContinuousAutoBudget.service";
 import type { CreatorBudgetRecoveryRequest, CreatorBudgetRecoveryRecord } from "../services/creatorBudgetRecovery.store";
+import { validMyuRecoveryReview, type MyuBudgetRecoveryView } from "../services/creatorMyuBudgetRecoveryView.service";
 import type { CreatorLineHealth } from "../services/creatorLineHealth.service";
 import { allowsScheduledCreatorAuto, EXTRA_CREATOR_BUDGET_SCOPE_IDS, isExtraCreatorBudgetScope, isVerifiedRoomCreator, LIVE_ROOM_SPEND_TREND,
   type ExtraCreatorBudgetScope } from "../services/creatorBudgetScope";
@@ -30,6 +31,7 @@ type AutoService = ReturnType<typeof createCreatorAutoBudgetService>;
 type ContinuousAutoService = ReturnType<typeof createCreatorContinuousAutoBudgetService>;
 export type ScopedCreatorBudgetServices = Partial<Record<ExtraCreatorBudgetScope, { service: BudgetService; autoService?: AutoService; continuousAutoService?: ContinuousAutoService;
   recoverUnknown?: (ownerId: number, request: CreatorBudgetRecoveryRequest, recheck: () => Promise<boolean>) => Promise<CreatorBudgetRecoveryRecord>;
+  recoveryView?: (ownerId: number) => Promise<MyuBudgetRecoveryView>;
   activeLegacy?: () => Promise<boolean> }>>;
 
 export function createCreatorWebBudgetRouter({ viewerIds, operatorIds, service, capEditor, autoService, continuousAutoService, autoDiagnostics, lineHealth, extraScopes = {}, extraConfigured = () => true, now = Date.now }: {
@@ -122,7 +124,14 @@ export function createCreatorWebBudgetRouter({ viewerIds, operatorIds, service, 
     if (!await recheck(req, id)) throw new WebBudgetError("BUDGET_OPERATOR_DENIED", 403, "สิทธิ์ตรวจสถานะ LINE เปลี่ยนแล้ว");
     return health;
   }));
-  router.post("/bubpa_shop189/recover-unknown", onlyOperator, onlyJson, json, handle(async (req, id) => {
+  router.get("/myushop4/recovery/status", get, onlyOperator, handle(async (req, id) => {
+    const read = configuredExtra("myushop4")?.recoveryView;
+    if (!read || !await recheck(req, id)) throw new WebBudgetError("BUDGET_RECOVERY_DISABLED", 403, "ยังตรวจทางกู้คืนไม่ได้");
+    const state = await read(id);
+    if (!await recheck(req, id)) throw new WebBudgetError("BUDGET_OPERATOR_DENIED", 403, "สิทธิ์ตรวจสถานะเปลี่ยนแล้ว");
+    return state;
+  }));
+  router.post(["/bubpa_shop189/recover-unknown", "/myushop4/recover-unknown"], onlyOperator, onlyJson, json, handle(async (req, id) => {
     const value: unknown = req.body;
     if (!fields(value, ["recoveryId", "oldOperationId", "oldCampaignId", "newCampaignId", "acknowledgedUnknown"]) ||
       typeof value.recoveryId !== "string" || !WEB_BUDGET_OPERATION_ID.test(value.recoveryId) ||
@@ -130,8 +139,10 @@ export function createCreatorWebBudgetRouter({ viewerIds, operatorIds, service, 
       typeof value.oldCampaignId !== "string" || !WEB_BUDGET_CAMPAIGN_ID.test(value.oldCampaignId) ||
       typeof value.newCampaignId !== "string" || !WEB_BUDGET_CAMPAIGN_ID.test(value.newCampaignId) ||
       value.oldCampaignId === value.newCampaignId || value.acknowledgedUnknown !== true) badInput();
-    const recover = configuredExtra("bubpa_shop189")?.recoverUnknown;
+    const client = req.path === "/myushop4/recover-unknown" ? "myushop4" : "bubpa_shop189";
+    const recover = configuredExtra(client)?.recoverUnknown;
     if (!recover) throw new WebBudgetError("BUDGET_RECOVERY_DISABLED", 404, "ยังไม่ได้เปิดการกู้คืนสำหรับบัญชีนี้");
+    if (client === "myushop4" && !validMyuRecoveryReview(value as unknown as CreatorBudgetRecoveryRequest)) badInput();
     if (!await recheck(req, id)) throw new WebBudgetError("BUDGET_OPERATOR_DENIED", 403, "ยังยืนยันสิทธิ์กู้คืนไม่ได้");
     const result = await recover(id, value as unknown as CreatorBudgetRecoveryRequest, () => recheck(req, id));
     return { recoveryId: result.recoveryId, clientId: result.clientId, oldCampaignId: result.oldCampaignId,

@@ -331,6 +331,21 @@ describe("Ppan continuous budget automation", () => {
     expect(f.dispatch).not.toHaveBeenCalled();
   });
 
+  it("shows an exact Srihiw campaign switch only to the owner without transferring its grant", async () => {
+    const f = fixture("live", LIVE_ROOM_SPEND_TREND, "srihiw", true, true);
+    f.refresh(0, { liveSessionStartedAt: "2026-11-07T13:00:00.000Z" });
+    const armed = await f.armPersistent(ROOM);
+    f.discover.mockResolvedValue(OTHER_ROOM);
+    await expect(f.service.status(true, OWNER, "detect-live")).resolves.toMatchObject({
+      canArm: false, canStop: true, preview: null, blockers: ["CAMPAIGN_CHANGED"],
+      campaignChange: { previousCampaignId: CAMPAIGN, currentCampaignId: OTHER_ROOM },
+    });
+    expect(await f.service.status(true, OWNER + 1, "detect-live")).not.toHaveProperty("campaignChange");
+    expect(await f.sessions.getLatest()).toMatchObject({ campaignId: CAMPAIGN, status: "ACTIVE" });
+    expect(f.dispatch).not.toHaveBeenCalled();
+    await expect(f.service.stop(OWNER, armed.sessionId)).resolves.toEqual({ stopped: true });
+  });
+
   it.each(["punpan_020", "srihiw", "nnshop5719", "ashopbytheta", "myushop4", "bubpa_shop189", "koolkool888", "boomkan", "luckyandrich59", "allmars77"] as const)(
     "keeps %s armed through pre-LIVE, ROI, budget, cap and a new room without using old spend evidence", async clientId => {
       const f = fixture("live", LIVE_ROOM_SPEND_TREND, clientId, true, true);

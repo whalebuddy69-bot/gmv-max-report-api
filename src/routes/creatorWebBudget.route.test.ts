@@ -35,7 +35,7 @@ afterEach(async () => {
 });
 
 async function start({ viewerIds = "27,42", operatorIds = "27", extraCapConfigured = true, withContinuous = false, withSrihiwContinuous = false,
-  withVerifiedContinuous = false, withBubpaRecovery = false, withLineHealth = false } = {}) {
+  withVerifiedContinuous = false, withBubpaRecovery = false, withMyuRecovery = false, withLineHealth = false } = {}) {
   const service: ReturnType<typeof createCreatorWebBudgetService> = {
     status: vi.fn(async operator => ({ clientId: "punpan_020", mode: operator ? "dry-run" : "disabled", cap: null, canPrepare: false, capEditAllowed: false })),
     prepare: vi.fn(async (_id, value) => ({ operationId: ID, mode: "dry-run", campaignId: value.expectedCampaignId,
@@ -105,6 +105,9 @@ async function start({ viewerIds = "27,42", operatorIds = "27", extraCapConfigur
       status: "QUARANTINED", historicalOutcome: "OUTCOME_UNKNOWN", initialEvidence: { privateDetail: PRIVATE_ERROR },
       finalEvidence: null, receipt: null, stagedAt: "2026-06-09T04:00:00.000Z", quarantinedAt: "2026-06-09T04:01:00.000Z" } as unknown as CreatorBudgetRecoveryRecord;
   });
+  const myuReview = vi.fn(async (_ownerId: number) => ({ clientId: "myushop4", state: "AVAILABLE", ...MYU_REVIEW } as const));
+  const recoverMyu = vi.fn(async (...args: Parameters<typeof recoverUnknown>) =>
+    ({ ...await recoverUnknown(...args), clientId: "myushop4" as const }));
   const lineHealth = vi.fn(async () => creatorLineHealthSchema.parse({ schemaVersion: 1, checkedAt: "2026-11-27T12:00:00.000Z",
     quota: { state: "EXHAUSTED", limit: 200, used: 200, checkedAt: "2026-11-27T12:00:00.000Z", errorCode: null },
     worker: { lastStartedAt: null, lastCompletedAt: null, inProgress: false, lastErrorCode: null },
@@ -117,7 +120,9 @@ async function start({ viewerIds = "27,42", operatorIds = "27", extraCapConfigur
     lineHealth: withLineHealth ? lineHealth : undefined,
     extraScopes: { srihiw: { service: srihiwService, continuousAutoService: withSrihiwContinuous ? sriAuto : undefined }, nnshop5719: nn,
       ashopbytheta: { ...ashop, continuousAutoService: withVerifiedContinuous ? shopRoom : undefined },
-      ...(withVerifiedContinuous ? { myushop4: { service: mockScoped("myushop4").service, continuousAutoService: myuRoom },
+      ...(withMyuRecovery ? { myushop4: { service: mockScoped("myushop4").service, continuousAutoService: myuRoom,
+        recoveryView: myuReview, recoverUnknown: recoverMyu } } : {}),
+      ...(withVerifiedContinuous ? { ...(!withMyuRecovery ? { myushop4: { service: mockScoped("myushop4").service, continuousAutoService: myuRoom } } : {}),
         koolkool888: { service: mockScoped("koolkool888").service, continuousAutoService: koolRoom },
         boomkan: { service: boomService, continuousAutoService: boomRoom } } : {}),
       ...(withVerifiedContinuous || withBubpaRecovery ? { bubpa_shop189: { service: bubpaService,
@@ -129,8 +134,31 @@ async function start({ viewerIds = "27,42", operatorIds = "27", extraCapConfigur
   const base = `http://127.0.0.1:${port}/automation/budget`;
   const post = (route: string, body = JSON.stringify(PREPARE), headers = HEADERS) => fetch(base + route, { method: "POST", headers, body });
   return { service, srihiwService, autoService, base, post, capEditor, nn, ashop, continuous, sriAuto, diagnostics, shopRoom, myuRoom, bubpaRoom, koolRoom, boomService, boomRoom,
-    bubpaService, recoverUnknown, lineHealth, setOperatorIds: (value: string) => { operatorIds = value; } };
+    bubpaService, recoverUnknown, recoverMyu, myuReview, lineHealth, setOperatorIds: (value: string) => { operatorIds = value; } };
 }
+
+const MYU_REVIEW = { recoveryId: "ad0fc3ce-d3fa-4fff-bc4f-8ae5df4af33a", oldOperationId: "8841611d-cd8c-4169-9015-20585c32c027",
+  oldCampaignId: "1882800587652257", newCampaignId: "1883390606997521" } as const;
+describe("Audited Myu historical UNKNOWN recovery HTTP scope", () => {
+  const getPath = "/myushop4/recovery/status", postPath = "/myushop4/recover-unknown";
+  it("keeps read-only review private and allows only the reviewed, acknowledged tuple on POST", async () => {
+    const h = await start({ withMyuRecovery: true });
+    expect((await fetch(h.base + getPath)).status).toBe(401);
+    expect((await fetch(h.base + getPath, { headers: { Authorization: "Bearer report-admin" } })).status).toBe(403);
+    expect(h.myuReview).not.toHaveBeenCalled();
+    expect(await (await fetch(h.base + getPath, { headers: HEADERS })).json()).toEqual({ clientId: "myushop4", state: "AVAILABLE", ...MYU_REVIEW });
+    expect(h.recoverMyu).not.toHaveBeenCalled();
+    for (const changed of [{ newCampaignId: "1880000000000000" }, { oldOperationId: ID }, { acknowledgedUnknown: false }]) {
+      expect((await h.post(postPath, JSON.stringify({ ...MYU_REVIEW, acknowledgedUnknown: true, ...changed }))).status).toBe(400);
+    }
+    expect(h.recoverMyu).not.toHaveBeenCalled();
+    const accepted = await h.post(postPath, JSON.stringify({ ...MYU_REVIEW, acknowledgedUnknown: true }));
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toEqual({ clientId: "myushop4", recoveryId: MYU_REVIEW.recoveryId,
+      oldCampaignId: MYU_REVIEW.oldCampaignId, newCampaignId: MYU_REVIEW.newCampaignId, status: "QUARANTINED", historicalOutcome: "OUTCOME_UNKNOWN" });
+    expect(h.myuRoom.arm).not.toHaveBeenCalled();
+  });
+});
 
 describe("Automation web budget HTTP boundary", () => {
   it("exposes LINE health only as a private fixed-scope operator GET and never an ad command", async () => {

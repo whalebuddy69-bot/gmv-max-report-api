@@ -4,6 +4,7 @@ import type { CreatorWebBudgetDatabase } from "./creatorWebBudget.store";
 import type { WebBudgetOutcome } from "./creatorWebBudget.service";
 
 export const CREATOR_BUDGET_HANDOFF_TABLE = "creator_budget_terminal_handoffs";
+export const CREATOR_BUDGET_MYU_HANDOFF_CAMPAIGNS = "creator_budget_myu_handoff_campaigns";
 export type CreatorBudgetHandoffPhase = "INTENT" | "PENDING" | "ACKED";
 const PUBLISHED_SCOPES = ["punpan_020","srihiw","nnshop5719","ashopbytheta","myushop4","bubpa_shop189","koolkool888","boomkan","luckyandrich59"];
 const HANDOFF_SCOPES = [...PUBLISHED_SCOPES,"allmars77"];
@@ -82,6 +83,15 @@ CREATE TABLE IF NOT EXISTS ${CREATOR_BUDGET_HANDOFF_TABLE} (
 CREATE INDEX IF NOT EXISTS creator_budget_terminal_handoffs_pending
   ON ${CREATOR_BUDGET_HANDOFF_TABLE}(client_id,next_attempt_at) WHERE phase='PENDING';
 ${SCOPE_UPGRADE}
+-- Separate exact-scoped metadata avoids breaking the old runner's published
+-- handoff constraint checks during rollback. No existing handoff is changed.
+CREATE TABLE IF NOT EXISTS ${CREATOR_BUDGET_MYU_HANDOFF_CAMPAIGNS} (
+  client_id text NOT NULL CHECK(client_id='myushop4'),
+  operation_id uuid NOT NULL,
+  campaign_id text NOT NULL CHECK(campaign_id ~ '^[1-9][0-9]{5,30}$'),
+  PRIMARY KEY(client_id,operation_id),
+  FOREIGN KEY(client_id,operation_id) REFERENCES ${CREATOR_BUDGET_HANDOFF_TABLE}(client_id,operation_id)
+);
 `;
 
 export interface CreatorBudgetHandoff {
@@ -93,6 +103,7 @@ function rows(value: unknown): Record<string, unknown>[] {
   if (!Array.isArray(value)) throw new Error("HANDOFF_STORE_UNAVAILABLE");
   return Array.isArray(value[0]) && typeof value[1] === "number" ? value[0] : value;
 }
+const campaignIdRegex = /^[1-9]\d{5,30}$/;
 export function createCreatorBudgetHandoffStore(database: CreatorWebBudgetDatabase) {
   async function run<T>(work: (query: (sql: string, parameters?: unknown[]) => Promise<unknown>) => Promise<T>): Promise<T> {
     const runner = database.createQueryRunner(); let begun = false;
@@ -130,11 +141,22 @@ export function createCreatorBudgetHandoffStore(database: CreatorWebBudgetDataba
           !Number.isSafeInteger(revision) || revision <= 0 || !Number.isSafeInteger(attempts) || attempts < 1 ||
           !["NOT_SENT","PROVIDER_REJECTED","APPLIED_VERIFIED","OUTCOME_UNKNOWN"].includes(String(row.outcome)) ||
           typeof row.operation_id !== "string" || row.claim_id !== claimId ||
-          (row.cancellation_campaign_id != null && (clientId !== "bubpa_shop189" || typeof row.cancellation_campaign_id !== "string"))) {
+          (row.cancellation_campaign_id != null && (clientId !== "bubpa_shop189" || typeof row.cancellation_campaign_id !== "string" ||
+            !campaignIdRegex.test(row.cancellation_campaign_id)))) {
           throw new Error("HANDOFF_STORE_UNAVAILABLE");
         }
+        let campaignId = row.cancellation_campaign_id;
+        if (clientId === "myushop4") {
+          const scoped = rows(await query(`SELECT campaign_id FROM ${CREATOR_BUDGET_MYU_HANDOFF_CAMPAIGNS}
+            WHERE client_id=$1 AND operation_id=$2`, [clientId, row.operation_id]));
+          const pinned = scoped[0]?.campaign_id;
+          if (scoped.length > 1 || (scoped.length === 1 && (typeof pinned !== "string" || !campaignIdRegex.test(pinned)))) {
+            throw new Error("HANDOFF_STORE_UNAVAILABLE");
+          }
+          campaignId = typeof pinned === "string" ? pinned : undefined;
+        }
         return { clientId, operationId: row.operation_id, ownerId, revision, outcome: row.outcome as WebBudgetOutcome,
-          claimId, attempts, ...(typeof row.cancellation_campaign_id === "string" ? { campaignId: row.cancellation_campaign_id } : {}) };
+          claimId, attempts, ...(typeof campaignId === "string" ? { campaignId } : {}) };
       });
     },
     async acknowledge(item: CreatorBudgetHandoff): Promise<void> {

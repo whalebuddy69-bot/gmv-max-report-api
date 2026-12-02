@@ -3,11 +3,14 @@ import type { AutomationVerifiedCreatorBinding } from "./creatorAutomationRegist
 import { configuredCreatorScheduledAutoLive } from "./creatorBudgetScope";
 import { bangkokDay, minor } from "./creatorRead.service";
 import { createCreatorWebBudgetAdapters } from "./creatorWebBudget.adapters";
-import type { CreatorBudgetRecoveryEvidence } from "./creatorBudgetRecovery.store";
+import { CREATOR_BUDGET_MYU_RECOVERY_OLD_CAMPAIGN, type CreatorBudgetRecoveryEvidence } from "./creatorBudgetRecovery.store";
 
 const FIXED = Object.freeze({ clientId: "bubpa_shop189", advertiserId: "7632368323640115207",
   tiktokAccountId: "7235929905719148546", identityId: "af94e7ff-cf71-5a99-8cf0-9d41b911d006",
   identityType: "BC_AUTH_TT" as const, identityAuthorizedBcId: "7627179356976201745" });
+const MYU = Object.freeze({ clientId: "myushop4", advertiserId: "7658481851635613703",
+  tiktokAccountId: "7327108528756244481", identityType: "BC_AUTH_TT" as const, identityAuthorizedBcId: "7627179356976201745" });
+const MYU_IDENTITY_SHA256 = "013dceb8a3ca0a0d36d295b62e536ad8a2fcd2a9dc026f8ede03732b882de1f0";
 const ORIGIN = "https://business-api.tiktok.com", PREFIX = "/open_api/v1.3";
 const INFO = "/campaign/gmv_max/info/", LIST = "/gmv_max/campaign/get/", ADVERTISER = "/advertiser/info/";
 const REPORT = "/gmv_max/report/get/", LIVE = "/identity/live/get/";
@@ -84,23 +87,36 @@ async function bytes(response: Response): Promise<Uint8Array> {
 }
 
 /** GET-only, default-off evidence for a distinct-campaign quarantine; never an execution or repair API. */
-export function createBubpaBudgetRecoveryEvidenceReader({ binding: configured, loadToken, fetchImpl = fetch, now = () => new Date(), env = process.env,
-  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }: {
+type RecoveryReaderOptions = {
   binding: AutomationVerifiedCreatorBinding;
   loadToken: () => Promise<string>;
   fetchImpl?: typeof fetch;
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
   sleep?: (ms: number) => Promise<void>;
-}): (oldCampaignId: string, newCampaignId: string) => Promise<CreatorBudgetRecoveryEvidence> {
-  if (!configured || Object.entries(FIXED).some(([key, value]) => configured[key as keyof typeof FIXED] !== value)) return fail();
-  const binding = Object.freeze({ ...FIXED });
+};
+export function createBubpaBudgetRecoveryEvidenceReader(options: RecoveryReaderOptions) {
+  const b = options.binding;
+  if (!b || Object.entries(FIXED).some(([key, value]) => b[key as keyof typeof FIXED] !== value)) return fail();
+  return createEvidenceReader(FIXED, "BUBPA_SHOP189", options);
+}
+export function createMyuBudgetRecoveryEvidenceReader(options: RecoveryReaderOptions) {
+  const b = options.binding;
+  if (!b || Object.entries(MYU).some(([key, value]) => b[key as keyof typeof MYU] !== value) ||
+    typeof b.identityId !== "string" || createHash("sha256").update(b.identityId).digest("hex") !== MYU_IDENTITY_SHA256) return fail();
+  return createEvidenceReader(Object.freeze({ ...MYU, identityId: b.identityId }), "MYUSHOP4", options);
+}
+function createEvidenceReader(binding: Readonly<AutomationVerifiedCreatorBinding> & { clientId: "bubpa_shop189" | "myushop4" },
+  scopeFlag: "BUBPA_SHOP189" | "MYUSHOP4", { loadToken, fetchImpl = fetch, now = () => new Date(),
+    env = process.env, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }: RecoveryReaderOptions
+): (oldCampaignId: string, newCampaignId: string) => Promise<CreatorBudgetRecoveryEvidence> {
   const flags = Object.fromEntries(["CREATOR_READ_ENABLED", "CREATOR_WEB_BUDGET_LIVE_ENABLED", "CREATOR_BUDGET_TEST_ENABLED",
-    "CREATOR_WEB_BUBPA_SHOP189_BUDGET_MODE", "CREATOR_WEB_BUBPA_SHOP189_BUDGET_LIVE_ENABLED",
-    "CREATOR_AUTO_BUDGET_BUBPA_SHOP189_MODE", "CREATOR_AUTO_BUDGET_BUBPA_SHOP189_LIVE_ENABLED"].map(k => [k, env[k]]));
+    `CREATOR_WEB_${scopeFlag}_BUDGET_MODE`, `CREATOR_WEB_${scopeFlag}_BUDGET_LIVE_ENABLED`,
+    `CREATOR_AUTO_BUDGET_${scopeFlag}_MODE`, `CREATOR_AUTO_BUDGET_${scopeFlag}_LIVE_ENABLED`].map(k => [k, env[k]]));
   return async (oldCampaignId, newCampaignId) => {
     try {
-      if (!id(oldCampaignId) || !id(newCampaignId) || oldCampaignId === newCampaignId || !configuredCreatorScheduledAutoLive(flags, binding.clientId)) return fail();
+      if (!id(oldCampaignId) || !id(newCampaignId) || oldCampaignId === newCampaignId || !configuredCreatorScheduledAutoLive(flags, binding.clientId) ||
+        (binding.clientId === "myushop4" && oldCampaignId !== CREATOR_BUDGET_MYU_RECOVERY_OLD_CAMPAIGN)) return fail();
       const started = now().getTime(), realStarted = Date.now(), day = bangkokDay(new Date(started));
       if (!Number.isFinite(started)) return fail();
       const currentTime = () => {

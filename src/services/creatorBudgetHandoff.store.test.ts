@@ -2,7 +2,8 @@ import { afterEach,describe,expect,it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { randomUUID } from "node:crypto";
 import { createCreatorWebBudgetStore } from "./creatorWebBudget.store";
-import { createCreatorBudgetHandoffStore,CREATOR_BUDGET_HANDOFF_TABLE as TABLE } from "./creatorBudgetHandoff.store";
+import { createCreatorBudgetHandoffStore,CREATOR_BUDGET_HANDOFF_TABLE as TABLE,
+  CREATOR_BUDGET_MYU_HANDOFF_CAMPAIGNS as MYU_CAMPAIGNS } from "./creatorBudgetHandoff.store";
 import type { WebBudgetProposal } from "./creatorWebBudget.service";
 
 const databases:PGlite[]=[];
@@ -113,6 +114,25 @@ describe("published nine-to-ten handoff scope migration",()=>{
       `ALTER TABLE ${TABLE} ADD CONSTRAINT creator_budget_terminal_handoffs_client_id_check CHECK(owner_id>0)`);
     const before=await checks(h.db);await expect(h.outbox.ensureSchema()).rejects.toThrow("HANDOFF_STORE_UNAVAILABLE");
     expect(await checks(h.db)).toEqual(before);
+  });
+
+  it("pins Myu cancellation to an existing exact handoff, never for other scopes or in the base column",async()=>{
+    const h=setup();await h.outbox.ensureSchema();
+    const id=randomUUID(), campaign="1882251852447906";
+    await h.db.query(`INSERT INTO ${TABLE}(client_id,operation_id,owner_id,policy_revision,phase,outcome)
+      VALUES('myushop4',$1,27,3,'PENDING','NOT_SENT'),('srihiw',$1,27,3,'PENDING','NOT_SENT')`,[id]);
+    await expect(h.db.query(`INSERT INTO ${MYU_CAMPAIGNS}(client_id,operation_id,campaign_id)
+      VALUES('srihiw',$1,$2)`,[id,campaign])).rejects.toMatchObject({code:"23514"});
+    await expect(h.db.query(`INSERT INTO ${MYU_CAMPAIGNS}(client_id,operation_id,campaign_id)
+      VALUES('myushop4',$1,$2)`,[randomUUID(),campaign])).rejects.toMatchObject({code:"23503"});
+    await expect(h.db.query(`INSERT INTO ${TABLE}(client_id,operation_id,owner_id,policy_revision,cancellation_campaign_id)
+      VALUES('myushop4',$1,27,3,$2)`,[randomUUID(),campaign])).rejects.toMatchObject({code:"23514"});
+    await expect(h.db.query(`INSERT INTO ${MYU_CAMPAIGNS}(client_id,operation_id,campaign_id)
+      VALUES('myushop4',$1,'BAD')`,[id])).rejects.toMatchObject({code:"23514"});
+    await h.db.query(`INSERT INTO ${MYU_CAMPAIGNS}(client_id,operation_id,campaign_id)
+      VALUES('myushop4',$1,$2)`,[id,campaign]);
+    expect(await h.outbox.claim("myushop4",id)).toMatchObject({clientId:"myushop4",campaignId:campaign,outcome:"NOT_SENT"});
+    expect(await h.outbox.claim("srihiw",id)).not.toHaveProperty("campaignId");
   });
 });
 

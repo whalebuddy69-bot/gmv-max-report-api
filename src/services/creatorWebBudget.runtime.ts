@@ -1,10 +1,13 @@
 import { AppDataSource } from "../db/dataSource";
 import { createExtraCreatorTokenLoader, loadCreatorToken } from "../routes/creatorRead.route";
 import { createCreatorWebBudgetRouter, type ScopedCreatorBudgetServices } from "../routes/creatorWebBudget.route";
-import { createCreatorWebBudgetAdapters, createCreatorWebCapAdapters, quarantineBubpaUnknownLease, queueCreatorAutoCheckFailureAlert, readPpanAutoLineStatus } from "./creatorWebBudget.adapters";
-import { createCreatorBudgetRecoveryStore } from "./creatorBudgetRecovery.store";
+import { createCreatorWebBudgetAdapters, createCreatorWebCapAdapters, quarantineBubpaUnknownLease, quarantineMyuUnknownLease,
+  queueCreatorAutoCheckFailureAlert, readPpanAutoLineStatus } from "./creatorWebBudget.adapters";
+import { createCreatorBudgetRecoveryStore, CREATOR_BUDGET_MYU_RECOVERY_OLD_CAMPAIGN, CREATOR_BUDGET_MYU_RECOVERY_OLD_OPERATION,
+  type CreatorBudgetRecoveryRequest } from "./creatorBudgetRecovery.store";
 import { createCreatorBudgetRecoveryService } from "./creatorBudgetRecovery.service";
-import { createBubpaBudgetRecoveryEvidenceReader } from "./creatorBudgetRecovery.adapters";
+import { createBubpaBudgetRecoveryEvidenceReader, createMyuBudgetRecoveryEvidenceReader } from "./creatorBudgetRecovery.adapters";
+import { createMyuBudgetRecoveryView, validMyuRecoveryReview } from "./creatorMyuBudgetRecoveryView.service";
 import { createCreatorWebBudgetService, WebBudgetError } from "./creatorWebBudget.service";
 import { createCreatorWebBudgetStore } from "./creatorWebBudget.store";
 import { createCreatorBudgetHandoffStore } from "./creatorBudgetHandoff.store";
@@ -40,7 +43,8 @@ export function createCreatorWebBudgetRuntime() {
   const diagnostics = createPpanAutoObservabilityStore(AppDataSource);
   const checkHealth = createCreatorAutoCheckHealthStore(AppDataSource);
   const recoveryStore = createCreatorBudgetRecoveryStore(AppDataSource);
-  let recoveryReady = false;
+  const myuRecoveryStore = createCreatorBudgetRecoveryStore(AppDataSource, undefined, "myushop4");
+  let recoveryReady = false, myuRecoveryReady = false;
   const lineConfirmed = new Set<string>();
   let diagnosticsReady = false, checkHealthReady = false;
   const viewerIds = () => process.env.CREATOR_AUTOMATION_VIEWER_USER_IDS;
@@ -124,7 +128,34 @@ export function createCreatorWebBudgetRuntime() {
         },
         discover: async () => (await reader()).campaign?.campaignId ?? null, legacyBusy: () => legacyBusy(clientId) });
       continuousScopes.push({ id: clientId, store: scopedSessions, service: scopedAuto });
+      const myu = clientId === "myushop4" ? (() => {
+        const enabled = () => myuRecoveryReady && process.env.CREATOR_BUDGET_MYUSHOP4_RECOVERY_ENABLED === "true" && scheduledLive("myushop4");
+        const readEvidence = (oldCampaignId: string, newCampaignId: string) =>
+          createMyuBudgetRecoveryEvidenceReader({ binding, loadToken })(oldCampaignId, newCampaignId);
+        const recoveryView = createMyuBudgetRecoveryView({ enabled, readEvidence, discover: async () => (await reader()).campaign?.campaignId ?? null,
+          existing: () => myuRecoveryStore.getForOldOperation(CREATOR_BUDGET_MYU_RECOVERY_OLD_OPERATION),
+          isExactStoppedUnknown: async ownerId => {
+            const [session, entry, policy] = await Promise.all([scopedSessions.getLatest(),
+              runtime.store.get(ownerId, CREATOR_BUDGET_MYU_RECOVERY_OLD_OPERATION), adapters.readPolicy()]);
+            return !!session && session.ownerId === ownerId && session.status === "STOPPED" && session.lastOutcome === "OUTCOME_UNKNOWN" &&
+              session.operationId === CREATOR_BUDGET_MYU_RECOVERY_OLD_OPERATION && session.campaignId === CREATOR_BUDGET_MYU_RECOVERY_OLD_CAMPAIGN &&
+              !!entry && entry.mode === "live" && entry.source === "auto" && entry.status === "OUTCOME_UNKNOWN" &&
+              entry.campaignId === CREATOR_BUDGET_MYU_RECOVERY_OLD_CAMPAIGN && entry.cap.revision === policy.revision &&
+              (entry.leaseHandoff === undefined || entry.leaseHandoff === "ACKED") &&
+              policy.locked && policy.writeCampaignId === undefined;
+          } });
+        return { recoveryView, recoverUnknown: async (ownerId: number, request: CreatorBudgetRecoveryRequest, recheck: () => Promise<boolean>) => {
+          if (!enabled() || !validMyuRecoveryReview(request)) throw new WebBudgetError("BUDGET_RECOVERY_DISABLED", 503, "การกู้คืนยังไม่พร้อม");
+          const authorizedAt = new Date().toISOString();
+          return createCreatorBudgetRecoveryService({ clientId: "myushop4", store: myuRecoveryStore,
+            readEvidence: input => readEvidence(input.oldCampaignId, input.newCampaignId),
+            recheckOperator: async id => enabled() && id === ownerId && await recheck() && await recheckOwner(id, authorizedAt),
+            releaseOldLease: input => quarantineMyuUnknownLease(input),
+          }).recover(ownerId, request);
+        } };
+      })() : {};
       extraScopes[clientId] = { ...runtime, continuousAutoService: scopedAuto,
+        ...myu,
         ...(clientId === "bubpa_shop189" ? { recoverUnknown: (async (ownerId, request, recheck) => {
           if (!recoveryReady || process.env.CREATOR_BUDGET_BUBPA_RECOVERY_ENABLED !== "true") {
             throw new WebBudgetError("BUDGET_RECOVERY_DISABLED", 503, "การกู้คืนยังไม่พร้อม");
@@ -187,6 +218,9 @@ export function createCreatorWebBudgetRuntime() {
       }
       if (continuousReady.has("bubpa_shop189") && process.env.CREATOR_BUDGET_BUBPA_RECOVERY_ENABLED === "true") {
         try { await recoveryStore.ensureSchema(); recoveryReady = true; } catch { recoveryReady = false; }
+      }
+      if (continuousReady.has("myushop4") && process.env.CREATOR_BUDGET_MYUSHOP4_RECOVERY_ENABLED === "true") {
+        try { await myuRecoveryStore.ensureSchema(); myuRecoveryReady = true; } catch { myuRecoveryReady = false; }
       }
       if (continuousReady.has("punpan_020")) {
         try { await diagnostics.ensureSchema(); diagnosticsReady = true; } catch { diagnosticsReady = false; }
