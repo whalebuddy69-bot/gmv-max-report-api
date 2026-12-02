@@ -157,6 +157,108 @@ function fixture(mode: "shadow" | "live" = "live", evidence: ContinuousEvidence 
   };
 }
 
+describe("read-only cap freshness during continuous context reads", () => {
+  const policyDelayMs = 21_000;
+
+  function letContextFinishLater(f: ReturnType<typeof fixture>, read: "readContext" | "readPreArmContext" | "readAutoDetectContext",
+    change?: Parameters<ReturnType<typeof fixture>["refresh"]>[1], elapsedMs = policyDelayMs) {
+    const pendingRead = vi.mocked<(campaignId: string) => Promise<unknown>>(f.adapters[read]!);
+    const original = pendingRead.getMockImplementation()!;
+    pendingRead.mockImplementationOnce(async (campaignId: string) => {
+      // The first cap GET started in parallel and finishes before TikTok.
+      await Promise.resolve();
+      f.refresh(elapsedMs, change);
+      return original(campaignId);
+    });
+  }
+
+  it("refreshes only the stale cap and exact scoped fence without rereading a fresh provider context", async () => {
+    const f = fixture();
+    letContextFinishLater(f, "readContext");
+    expect(await f.service.status(true, OWNER)).toMatchObject({ canArm: true, blockers: [],
+      preview: { campaignId: CAMPAIGN, status: "WOULD_INCREASE", policyRevision: CAP_REVISION, targetBudgetMinor: 780_000 } });
+    expect(f.adapters.readContext).toHaveBeenCalledTimes(1);
+    expect(f.adapters.readPolicy).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(f.ledger.hasFence).mock.calls).toEqual([[CAMPAIGN], [CAMPAIGN]]);
+    expect(f.dispatch).not.toHaveBeenCalled();
+    expect(f.adapters.acquireLease).not.toHaveBeenCalled();
+  });
+
+  it.each(["scheduled", "detected"] as const)("refreshes a cap aged by the %s read before permitting only the Auto session", async (kind) => {
+    const f = fixture("live", LIVE_ROOM_SPEND_TREND, "myushop4", true, kind === "detected");
+    const read = kind === "scheduled" ? "readPreArmContext" : "readAutoDetectContext";
+    letContextFinishLater(f, read);
+    await expect(kind === "scheduled" ? f.armWaiting() : f.armPersistent(null)).resolves.toMatchObject({ waitingForLive: true });
+    expect(f.adapters[read]).toHaveBeenCalledTimes(1);
+    expect(f.adapters.readPolicy).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(f.ledger.hasFence).mock.calls).toEqual([[CAMPAIGN], [CAMPAIGN]]);
+    expect(f.dispatch).not.toHaveBeenCalled();
+    expect(f.adapters.acquireLease).not.toHaveBeenCalled();
+  });
+
+  it.each(["fresh-cap", "wrong-campaign", "stale-context", "policy-lock", "ledger-fence", "invalid-cap", "future-cap"] as const)(
+    "does not reread a %s snapshot", async (kind) => {
+      const f = fixture();
+      const firstRead = Date.parse(f.readContext().observedAt);
+      if (kind === "policy-lock") f.setPolicy({ locked: true });
+      if (kind === "ledger-fence") vi.mocked(f.ledger.hasFence).mockResolvedValueOnce(true);
+      if (kind === "invalid-cap") f.setPolicy({ campaignCapMinor: 0 });
+      if (kind === "future-cap") f.setPolicy({ readAt: ts(firstRead + 40_000) });
+      letContextFinishLater(f, "readContext", kind === "wrong-campaign" ? { campaignId: ROOM }
+        : kind === "stale-context" ? { observedAt: ts(firstRead - 10_000) } : undefined, kind === "fresh-cap" ? 20_000 : policyDelayMs);
+      expect((await f.service.status(true, OWNER)).canArm).toBe(kind === "fresh-cap");
+      expect(f.adapters.readPolicy).toHaveBeenCalledTimes(1);
+      expect(f.ledger.hasFence).toHaveBeenCalledTimes(1);
+      expect(f.dispatch).not.toHaveBeenCalled();
+    });
+
+  it.each(["policy-lock", "ledger-fence", "lower-cap"] as const)("keeps a newly read %s authoritative", async (kind) => {
+    const f = fixture();
+    const startAt = Date.parse(f.readContext().observedAt);
+    if (kind === "ledger-fence") vi.mocked(f.ledger.hasFence).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    if (kind !== "ledger-fence") {
+      vi.mocked(f.adapters.readPolicy).mockResolvedValueOnce({ locked: false, autoLineReady: true, readAt: ts(startAt),
+        revision: CAP_REVISION, campaignCapMinor: 1_000_000, clientDailyCapMinor: 1_100_000 });
+      vi.mocked(f.adapters.readPolicy).mockResolvedValueOnce({ locked: kind === "policy-lock", autoLineReady: true,
+        readAt: ts(startAt + policyDelayMs), revision: kind === "lower-cap" ? CAP_REVISION + 1 : CAP_REVISION,
+        campaignCapMinor: kind === "lower-cap" ? 700_000 : 1_000_000, clientDailyCapMinor: 1_100_000 });
+    }
+    letContextFinishLater(f, "readContext");
+    const state = await f.service.status(true, OWNER);
+    expect(state.canArm).toBe(false);
+    expect(f.adapters.readPolicy).toHaveBeenCalledTimes(2);
+    if (kind !== "lower-cap") expect(state.blockers).toContain("WRITE_LOCKED");
+    else expect(state.preview).toMatchObject({ status: "CAMPAIGN_CAP_EXCEEDED", policyRevision: CAP_REVISION + 1 });
+    expect(f.dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each(["timeout", "old-read-at", "revision-rollback", "recovery-pin-mismatch", "context-expires"] as const)(
+    "fails closed after a single unsuccessful cap reread (%s)", async kind => {
+      const f = fixture();
+      const startAt = Date.parse(f.readContext().observedAt);
+      const first: WebBudgetPolicy = { locked: false, autoLineReady: true, readAt: ts(startAt),
+        revision: CAP_REVISION, campaignCapMinor: 1_000_000, clientDailyCapMinor: 1_100_000 };
+      const policy = vi.mocked(f.adapters.readPolicy).mockResolvedValueOnce(first);
+      if (kind === "timeout") policy.mockRejectedValueOnce(new Error("policy unavailable"));
+      else if (kind === "context-expires") policy.mockImplementationOnce(async () => {
+        f.refresh(30_001);
+        return { ...first, readAt: f.readContext().observedAt };
+      });
+      else policy.mockResolvedValueOnce({ ...first,
+        readAt: kind === "old-read-at" ? first.readAt : ts(startAt + policyDelayMs),
+        ...(kind === "revision-rollback" ? { revision: CAP_REVISION - 1 } : {}),
+        ...(kind === "recovery-pin-mismatch" ? { writeCampaignId: ROOM, recoveryId: "11234567-1234-4234-8234-123456789012" } : {}),
+      });
+      letContextFinishLater(f, "readContext");
+      expect((await f.service.status(true, OWNER)).canArm).toBe(false);
+      expect(f.adapters.readContext).toHaveBeenCalledTimes(1);
+      expect(f.adapters.readPolicy).toHaveBeenCalledTimes(2);
+      expect(f.ledger.hasFence).toHaveBeenCalledTimes(2);
+      expect(f.dispatch).not.toHaveBeenCalled();
+      expect(f.adapters.acquireLease).not.toHaveBeenCalled();
+    });
+});
+
 describe("Ppan continuous budget automation", () => {
   it("does not clear a new NOT_SENT pending operation before durable tombstone acknowledgement, even after Stop",async()=>{
     const f=fixture();await f.arm();
@@ -318,7 +420,7 @@ describe("Ppan continuous budget automation", () => {
     const f = fixture("live", LIVE_ROOM_SPEND_TREND, "ashopbytheta", true, true);
     f.refresh(0, { liveSessionStartedAt: "2026-11-07T13:00:00.000Z" });
     const armed = await f.armPersistent(ROOM);
-    f.discover.mockResolvedValue(OTHER_ROOM);
+    f.discover.mockResolvedValue(null);
     f.refresh(60_000); await f.service.tick();
     expect(await f.service.status(true, OWNER, "detect-live")).toMatchObject({ blockers: ["CAMPAIGN_NOT_VISIBLE"], continuousSession: { reason: "CAMPAIGN_NOT_VISIBLE" } });
     f.discover.mockResolvedValue(CAMPAIGN);
@@ -331,8 +433,8 @@ describe("Ppan continuous budget automation", () => {
     expect(f.dispatch).not.toHaveBeenCalled();
   });
 
-  it("shows an exact Srihiw campaign switch only to the owner without transferring its grant", async () => {
-    const f = fixture("live", LIVE_ROOM_SPEND_TREND, "srihiw", true, true);
+  it.each(["srihiw", "ashopbytheta", "punpan_020"] as const)("shows an exact %s campaign switch only to the owner without transferring its grant", async clientId => {
+    const f = fixture("live", LIVE_ROOM_SPEND_TREND, clientId, true, true);
     f.refresh(0, { liveSessionStartedAt: "2026-11-07T13:00:00.000Z" });
     const armed = await f.armPersistent(ROOM);
     f.discover.mockResolvedValue(OTHER_ROOM);
@@ -341,6 +443,8 @@ describe("Ppan continuous budget automation", () => {
       campaignChange: { previousCampaignId: CAMPAIGN, currentCampaignId: OTHER_ROOM },
     });
     expect(await f.service.status(true, OWNER + 1, "detect-live")).not.toHaveProperty("campaignChange");
+    f.refresh(60_000); await f.service.tick();
+    expect(await f.service.status(true, OWNER, "summary")).toMatchObject({ continuousSession: { reason: "CAMPAIGN_CHANGED" } });
     expect(await f.sessions.getLatest()).toMatchObject({ campaignId: CAMPAIGN, status: "ACTIVE" });
     expect(f.dispatch).not.toHaveBeenCalled();
     await expect(f.service.stop(OWNER, armed.sessionId)).resolves.toEqual({ stopped: true });

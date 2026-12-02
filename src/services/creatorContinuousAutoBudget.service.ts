@@ -6,7 +6,7 @@ import type { CreatorAutoBudgetRounding } from "./creatorAutoBudgetMoney";
 import type { AutoBudgetOverviewState } from "./creatorAutoBudget.service";
 import type { CreatorContinuousAutoBudgetClient, createCreatorContinuousAutoBudgetStore } from "./creatorContinuousAutoBudget.store";
 import type { PpanAutoTickObservation, PpanAutoTickReason } from "./ppanAutoObservability.store";
-import { WEB_BUDGET_CAMPAIGN_ID, WEB_BUDGET_MAX_MINOR, WebBudgetError,
+import { WEB_BUDGET_CAMPAIGN_ID, WEB_BUDGET_MAX_MINOR, WEB_BUDGET_OPERATION_ID, WebBudgetError,
   type createCreatorWebBudgetService, type WebBudgetAdapters, type WebBudgetContext, type WebBudgetPolicy, type WebBudgetPreArmContext, type WebBudgetRoomEvidence, type WebBudgetStore } from "./creatorWebBudget.service";
 
 type Sessions = ReturnType<typeof createCreatorContinuousAutoBudgetStore>;
@@ -26,6 +26,7 @@ type ArmInput = { expectedCampaignId: string; expectedBudgetMinor: number; expec
 type Mode = "disabled" | "shadow" | "live";
 const unavailable = () => new WebBudgetError("AUTO_BUDGET_NOT_READY", 409, "ข้อมูลสำหรับเปิด Auto ยังไม่ครบ จึงยังไม่ส่งคำสั่งจริง");
 const CLIENT = "punpan_020" as const;
+const POLICY_FRESH_MS = 20_000;
 function instant(value: unknown) {
   if (typeof value !== "string") return NaN;
   const ms = Date.parse(value);
@@ -105,10 +106,13 @@ function persistentSettingsHold(ctx: Pick<WebBudgetPreArmContext, "settingsFinge
   }
   return ctx.nonRoiSettingsFingerprint === row.baselineNonRoiSettingsFingerprint ? null : "CAMPAIGN_SETTINGS_CHANGED";
 }
+function validPolicyAmounts(policy: WebBudgetPolicy) {
+  return validAmount(policy.campaignCapMinor) && validAmount(policy.clientDailyCapMinor) && Number.isSafeInteger(policy.revision) &&
+    policy.revision > 0;
+}
 function freshPolicy(policy: WebBudgetPolicy, at: Date) {
   const age = at.getTime() - instant(policy.readAt);
-  return validAmount(policy.campaignCapMinor) && validAmount(policy.clientDailyCapMinor) && Number.isSafeInteger(policy.revision) &&
-    policy.revision > 0 && age >= 0 && age <= 20_000;
+  return validPolicyAmounts(policy) && age >= 0 && age <= POLICY_FRESH_MS;
 }
 function validScheduledContext(ctx: WebBudgetPreArmContext, campaignId: string, at: Date) {
   const start = instant(ctx.scheduleStartAt), end = ctx.scheduleEndAt === null ? Infinity : instant(ctx.scheduleEndAt);
@@ -178,22 +182,44 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, adapt
     }
     return null;
   }
+  async function readWithPolicy<T extends WebBudgetContext | WebBudgetPreArmContext | null>(campaignId: string, contextRead: Promise<T>) {
+    const [context, policy, fenced] = await Promise.all([contextRead, adapters.readPolicy(), ledger.hasFence(campaignId)]);
+    const initial = { context, policy, fenced };
+    const at = now(), policyAt = instant(policy.readAt);
+    const matchingPin = (value: WebBudgetPolicy) => value.writeCampaignId === undefined
+      ? value.recoveryId === undefined : value.writeCampaignId === campaignId && typeof value.recoveryId === "string" &&
+        WEB_BUDGET_OPERATION_ID.test(value.recoveryId);
+    // A slow, independently valid TikTok response must not make an otherwise
+    // usable cap stale. Retry neither provider evidence nor a known lock.
+    if (!context || context.campaignId !== campaignId || !freshContext(context, at) ||
+      policy.locked !== false || fenced !== false || !validPolicyAmounts(policy) || !matchingPin(policy) ||
+      !Number.isFinite(policyAt) || at.getTime() - policyAt <= POLICY_FRESH_MS) return initial;
+    try {
+      const [latest, latestFence] = await Promise.all([adapters.readPolicy(), ledger.hasFence(campaignId)]);
+      const checkedAt = now();
+      if (freshPolicy(latest, checkedAt) && freshContext(context, checkedAt) && instant(latest.readAt) > policyAt &&
+        typeof latest.locked === "boolean" && typeof latestFence === "boolean" && matchingPin(latest) &&
+        (policy.recoveryId === undefined || latest.recoveryId === policy.recoveryId) && latest.revision >= policy.revision &&
+        (latest.revision !== policy.revision || (latest.campaignCapMinor === policy.campaignCapMinor &&
+          latest.clientDailyCapMinor === policy.clientDailyCapMinor))) return { context, policy: latest, fenced: latestFence };
+    } catch { /* The original stale policy remains unusable for this check. */ }
+    // Keep the original freshness timestamp. Do not re-read TikTok, and do not
+    // throw here to force the context fallback into another round of GETs.
+    return initial;
+  }
   async function read(campaignId: string, evidence: EvidenceMode, expectedLiveSessionId?: string, autoDetectLive?: true) {
     if (autoDetectLive && !adapters.readScheduledLiveContext) throw unavailable();
     const readContext = evidence === LIVE_ROOM_SPEND_TREND && adapters.readScheduledLiveContext
       ? autoDetectLive ? adapters.readScheduledLiveContext(campaignId, expectedLiveSessionId, true)
         : adapters.readScheduledLiveContext(campaignId, expectedLiveSessionId) : adapters.readContext(campaignId);
-    const [context, policy, fenced] = await Promise.all([readContext, adapters.readPolicy(), ledger.hasFence(campaignId)]);
-    return { context, policy, fenced };
+    return readWithPolicy(campaignId, readContext);
   }
   async function readScheduled(campaignId: string) {
-    const [context, policy, fenced] = await Promise.all([adapters.readPreArmContext!(campaignId), adapters.readPolicy(), ledger.hasFence(campaignId)]);
-    return { context, policy, fenced };
+    return readWithPolicy(campaignId, adapters.readPreArmContext!(campaignId));
   }
   async function readDetected(campaignId: string, expectedLiveSessionId?: string) {
     if (!adapters.readAutoDetectContext) throw unavailable();
-    const [context, policy, fenced] = await Promise.all([adapters.readAutoDetectContext(campaignId, expectedLiveSessionId), adapters.readPolicy(), ledger.hasFence(campaignId)]);
-    return { context, policy, fenced };
+    return readWithPolicy(campaignId, adapters.readAutoDetectContext(campaignId, expectedLiveSessionId));
   }
 
   async function trackPersistent(row: Session, campaign: string) {
@@ -277,8 +303,8 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, adapt
     if (currentMode === "disabled") return { ...base, canArm: false, preview: null, blockers: [] };
     try {
       const campaign = await discover();
-      if (clientId === "srihiw" && view === "detect-live" && campaign &&
-        own?.status === "ACTIVE" && own.keepAutoAcrossRooms && campaign !== own.campaignId &&
+      if (view === "detect-live" && campaign &&
+        own?.status === "ACTIVE" && own.keepAutoAcrossRooms && !own.operationId && campaign !== own.campaignId &&
         WEB_BUDGET_CAMPAIGN_ID.test(campaign) && WEB_BUDGET_CAMPAIGN_ID.test(own.campaignId)) {
         return { ...base, canArm: false, preview: null, blockers: ["CAMPAIGN_CHANGED"],
           campaignChange: { previousCampaignId: own.campaignId, currentCampaignId: campaign } };
@@ -468,7 +494,7 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, adapt
       if (campaign !== row.campaignId) {
         if (checkHealth) checkHealth.outcome = "NORMAL_HOLD"; // a successful list read, not a provider error
         pulse = undefined; reason = "CAMPAIGN_ENDED";
-        if (persistent) publicDetail = "CAMPAIGN_NOT_VISIBLE";
+        if (persistent) publicDetail = campaign && WEB_BUDGET_CAMPAIGN_ID.test(campaign) ? "CAMPAIGN_CHANGED" : "CAMPAIGN_NOT_VISIBLE";
         else await sessions.stop(row.ownerId, row.sessionId, "CAMPAIGN_ENDED");
         return;
       }

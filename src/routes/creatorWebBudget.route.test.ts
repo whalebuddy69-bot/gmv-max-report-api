@@ -443,6 +443,56 @@ describe("Automation web budget HTTP boundary", () => {
     expect(h.continuous.status).toHaveBeenLastCalledWith(true, 27);
   });
 
+  it("lets cheap multi-tab polling fill the old shared GET quota without starving scoped Auto or writes", async () => {
+    const h = await start({ withContinuous: true, withSrihiwContinuous: true, withVerifiedContinuous: true });
+    const clients = ["", "srihiw", "nnshop5719", "ashopbytheta", "myushop4", "bubpa_shop189", "koolkool888", "boomkan"];
+    for (let tab = 0; tab < 3; tab++) for (const client of clients) {
+      const summary = await fetch(h.base + (client ? `/${client}` : "") + "/auto/status?view=summary", { headers: HEADERS });
+      expect(summary.status).toBe(200);
+      const cap = await fetch(h.base + (client ? `/cap/${client}` : "/status"), { headers: HEADERS });
+      expect(cap.status).toBe(200);
+    }
+    const path = "/ashopbytheta/auto/status?view=detect-live";
+    expect((await fetch(h.base + path)).status).toBe(401);
+    const detail = await fetch(h.base + path, { headers: HEADERS });
+    expect(detail.status).toBe(200);
+    expect(detail.headers.get("cache-control")).toBe("no-store");
+    expect(h.shopRoom.status).toHaveBeenLastCalledWith(true, 27, "detect-live");
+    expect((await h.post("/prepare", JSON.stringify(PREPARE), { ...HEADERS, Origin: "https://other.example" })).status).toBe(403);
+    expect((await h.post("/prepare")).status).toBe(200);
+    expect(h.service.prepare).toHaveBeenCalledTimes(1);
+    expect(h.service.confirm).not.toHaveBeenCalled();
+  });
+
+  it("joins simultaneous detailed GETs only for the same scope and authority, then reads fresh", async () => {
+    const h = await start({ withVerifiedContinuous: true, withSrihiwContinuous: true });
+    let unblock!: () => void;
+    const wait = new Promise<void>(resolve => { unblock = resolve; });
+    const original = h.shopRoom.status.getMockImplementation()!;
+    h.shopRoom.status.mockImplementation(async (operator, ...rest) => {
+      if (operator) await wait;
+      return original(operator, ...rest);
+    });
+    const same = () => fetch(h.base + "/ashopbytheta/auto/status?view=detect-live", { headers: HEADERS });
+    const first = same();
+    let second: Promise<Response> | undefined;
+    try {
+      await vi.waitFor(() => expect(h.shopRoom.status).toHaveBeenCalledTimes(1));
+      second = same();
+      await vi.waitFor(() => expect(auth.loadSessionUser).toHaveBeenCalledTimes(2));
+      const differentAccount = await fetch(h.base + "/srihiw/auto/status?view=detect-live", { headers: HEADERS });
+      expect(differentAccount.status).toBe(200);
+      expect(h.sriAuto.status).toHaveBeenCalledWith(true, 27, "detect-live");
+      const viewer = await fetch(h.base + "/ashopbytheta/auto/status?view=detect-live", { headers: { Authorization: "Bearer report-admin" } });
+      expect(viewer.status).toBe(200);
+      expect(h.shopRoom.status.mock.calls).toEqual([[true, 27, "detect-live"], [false, 42, "detect-live"]]);
+    } finally { unblock(); await Promise.allSettled(second ? [first, second] : [first]); }
+    expect((await first).status).toBe(200);
+    expect((await second!).status).toBe(200);
+    expect((await same()).status).toBe(200);
+    expect(h.shopRoom.status.mock.calls).toEqual([[true, 27, "detect-live"], [false, 42, "detect-live"], [true, 27, "detect-live"]]);
+  });
+
   it("opens the continuous contract only for Ppan, requires exact viewed LIVE room and never accepts a client time limit", async () => {
     const h = await start({ withContinuous: true });
     const payload = { expectedCampaignId: PREPARE.expectedCampaignId, expectedLiveSessionId: "90000000000002", expectedBudgetMinor: PREPARE.expectedBudgetMinor,

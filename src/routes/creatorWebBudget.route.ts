@@ -12,13 +12,12 @@ import type { createCreatorContinuousAutoBudgetService } from "../services/creat
 import type { CreatorBudgetRecoveryRequest, CreatorBudgetRecoveryRecord } from "../services/creatorBudgetRecovery.store";
 import { validMyuRecoveryReview, type MyuBudgetRecoveryView } from "../services/creatorMyuBudgetRecoveryView.service";
 import type { CreatorLineHealth } from "../services/creatorLineHealth.service";
+import { CREATOR_BUDGET_AUTO_STATUS_PATHS as AUTO_STATUS_PATHS, createCreatorBudgetRequestLimit } from "../services/creatorBudgetRequestLimit";
 import { allowsScheduledCreatorAuto, EXTRA_CREATOR_BUDGET_SCOPE_IDS, isExtraCreatorBudgetScope, isVerifiedRoomCreator, LIVE_ROOM_SPEND_TREND,
   type ExtraCreatorBudgetScope } from "../services/creatorBudgetScope";
 
 export const CREATOR_WEB_BUDGET_ORIGIN = "https://report.whalebuddy69.com";
 const JSON_TYPE = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i;
-const BOUNDARY_MS = 60_000, READ_LIMIT = 48, POST_LIMIT = 12;
-const AUTO_STATUS_PATHS = ["/auto/status", ...EXTRA_CREATOR_BUDGET_SCOPE_IDS.map(id => `/${id}/auto/status`)];
 const safeAmount = (input: unknown): input is number => typeof input === "number" && Number.isSafeInteger(input) && input > 0;
 function fields(value: unknown, keys: string[]): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === keys.length
@@ -44,8 +43,8 @@ export function createCreatorWebBudgetRouter({ viewerIds, operatorIds, service, 
   service: BudgetService; now?: () => number;
 }) {
   const router = Router({ caseSensitive: true, strict: true });
-  const windows = new Map<number, { read: number; post: number }>();
-  let windowStart = -Infinity;
+  const allowRequest = createCreatorBudgetRequestLimit();
+  const detailInFlight = new Map<string, Promise<unknown>>();
   const canOperate = (id: number) => parseAutomationViewerIds(viewerIds()).has(id) && parseAutomationViewerIds(operatorIds()).has(id);
   async function recheck(req: Request, id: number): Promise<boolean> {
     try {
@@ -77,15 +76,10 @@ export function createCreatorWebBudgetRouter({ viewerIds, operatorIds, service, 
     if (owner === undefined || !viewers.has(owner)) {
       res.status(403).json({ error: { code: "AUTOMATION_ACCESS_DENIED", message: "บัญชีนี้ยังไม่ได้รับสิทธิ์ Automation" } }); return;
     }
-    const time = now();
-    if (time < windowStart || time - windowStart >= BOUNDARY_MS) { windows.clear(); windowStart = time; }
-    for (const id of windows.keys()) if (!viewers.has(id)) windows.delete(id);
-    const budget = windows.get(owner) ?? { read: 0, post: 0 };
-    const key = req.method === "POST" ? "post" : "read";
-    if (budget[key] >= (key === "post" ? POST_LIMIT : READ_LIMIT)) {
+    const query = req.originalUrl.indexOf("?");
+    if (!allowRequest(owner, viewers, req.method, req.path, query < 0 ? "" : req.originalUrl.slice(query), now())) {
       res.set("Retry-After", "60").status(429).json({ error: { code: "BUDGET_RATE_LIMITED", message: "รอสักครู่ก่อนทำรายการใหม่" } }); return;
     }
-    budget[key]++; windows.set(owner, budget);
     next();
   });
   const onlyOperator: RequestHandler = (req, res, next) => {
@@ -185,11 +179,21 @@ export function createCreatorWebBudgetRouter({ viewerIds, operatorIds, service, 
     const selected = firstSegment(req);
     const legacyInUse = selected === "nnshop5719" && await configuredExtra(selected)?.activeLegacy?.();
     const continuous = legacyInUse ? undefined : continuousFor(req);
-    if (req.query.view === "detect-live") {
-      return continuous ? continuous.status(canOperate(id), id, "detect-live") : autoFor(req).status(canOperate(id), id);
+    const operator = canOperate(id);
+    if (req.query.view !== "detect-live") {
+      const auto = continuous ?? autoFor(req);
+      return req.originalUrl.includes("?") ? auto.status(operator, id, "summary") : auto.status(operator, id);
     }
-    const auto = continuous ?? autoFor(req);
-    return req.originalUrl.includes("?") ? auto.status(canOperate(id), id, "summary") : auto.status(canOperate(id), id);
+    // Identical simultaneous reads may share work after each request passes
+    // auth and quotas. Never retain a result or use this for an arm/write.
+    // NN can switch between exact concurrent and legacy readers independently.
+    const key = `${id}:${req.path}:${operator}:${!!continuous}`;
+    const existing = detailInFlight.get(key);
+    if (existing) return existing;
+    const pending = (continuous ? continuous.status(operator, id, "detect-live") : autoFor(req).status(operator, id))
+      .finally(() => { detailInFlight.delete(key); });
+    detailInFlight.set(key, pending);
+    return pending;
   }));
   router.post(scopedPaths("/auto/arm"), onlyOperator, onlyJson, json, handle((req, id) => {
     const value: unknown = req.body;
