@@ -9,6 +9,7 @@ import { automationRouter, initializeCreatorMonitor } from "./routes/automation.
 import { authRouter } from "./routes/auth.route";
 import { oauthRouter } from "./routes/oauth.route";
 import { usersRouter } from "./routes/users.route";
+import { createIntegrationReadinessRouter } from "./routes/integrationReadiness.route";
 import { reportsRouter } from "./routes/reports.route";
 import { storesRouter } from "./routes/stores.route";
 import { syncRouter } from "./routes/sync.route";
@@ -46,6 +47,7 @@ app.get("/health", (_req, res) => {
 app.use("/auth", authRouter);
 app.use("/analytics", analyticsRouter);
 app.use("/users", usersRouter);
+app.use("/ads/integration-readiness", createIntegrationReadinessRouter());
 
 // TikTok OAuth redirect (no auth)
 app.use("/oauth", oauthRouter);
