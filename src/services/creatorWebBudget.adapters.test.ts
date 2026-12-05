@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { CREATOR_BINDING } from "./creatorRead.service";
+import type { AutomationVerifiedCreatorBinding } from "./creatorAutomationRegistry.service";
 import { createCreatorWebBudgetAdapters, createCreatorWebCapAdapters, quarantineBubpaUnknownLease, queueCreatorAutoCheckFailureAlert } from "./creatorWebBudget.adapters";
 import type { WebAutoBudgetProof, WebBudgetContext, WebBudgetSource } from "./creatorWebBudget.service";
 import { configuredCreatorAutoBudgetMode, configuredCreatorWebBudgetMode, configuredPpanSpendTrendLive, creatorBudgetPolicyPath,
@@ -24,11 +25,14 @@ const SCHEDULED_SCOPES = [["punpan_020", {}], ["srihiw", { extra: true }], ["nns
   ["luckyandrich59", { extraClient: "luckyandrich59" }], ["allmars77", { extraClient: "allmars77" }]] as const;
 
 describe("read-only proof of a later replacement Creator campaign", () => {
-  const oldId = CAMPAIGN, nextId = OTHER_CAMPAIGN, binding = CREATOR_BINDING;
-  function proof({ oldState = "DISABLE", oldEnd, listPatch, oldPatch, nextPatch, readEnabled = true }: {
+  const oldId = CAMPAIGN, nextId = OTHER_CAMPAIGN;
+  const exactSrihiw = { ...SRIHIW, advertiserId: "7603349337834192912", tiktokAccountId: "7575733903139373057" };
+  function proof({ oldState = "DISABLE", oldEnd, listPatch, oldPatch, nextPatch, readEnabled = true, extraBinding }: {
     oldState?: string; oldEnd?: string; listPatch?: (rows: Record<string, unknown>[]) => unknown[];
     oldPatch?: Record<string, unknown>; nextPatch?: Record<string, unknown>; readEnabled?: boolean;
+    extraBinding?: AutomationVerifiedCreatorBinding;
   } = {}) {
+    const binding = extraBinding ?? CREATOR_BINDING;
     const old = { advertiser_id: binding.advertiserId, campaign_id: oldId, operation_status: oldState,
       create_time: "2025-03-14 00:00:00", modify_time: "2025-03-15 08:55:00" };
     const next = { ...old, campaign_id: nextId, operation_status: "ENABLE", create_time: "2025-03-15 08:56:00",
@@ -50,7 +54,7 @@ describe("read-only proof of a later replacement Creator campaign", () => {
       expect([oldId, nextId]).toContain(id);
       return Response.json({ code: 0, data: id === oldId ? { ...detail(old), ...oldPatch } : { ...detail(next), ...nextPatch } });
     });
-    const adapter = createCreatorWebBudgetAdapters({ loadToken: async () => TOKEN, fetchImpl: request,
+    const adapter = createCreatorWebBudgetAdapters({ loadToken: async () => TOKEN, fetchImpl: request, extraBinding,
       env: { CREATOR_READ_ENABLED: String(readEnabled) }, now: () => new Date(NOW) });
     return { read: () => adapter.isPreviousCampaignInactive!(oldId, nextId), request, adapter };
   }
@@ -64,6 +68,20 @@ describe("read-only proof of a later replacement Creator campaign", () => {
     await expect(proof({ oldState: "ENABLE", oldEnd: "2025-03-15 09:00:01" }).read()).resolves.toBe(false);
     await expect(proof({ oldState: "ENABLE", oldEnd: "2025-03-15 08:59:00", oldPatch: { schedule_type: "SCHEDULE_FROM_NOW" } }).read()).resolves.toBe(false);
     await expect(proof({ oldState: "ENABLE", oldEnd: "" }).read()).resolves.toBeNull();
+  });
+  it.each(["FROM_NOW", "SCHEDULE_FROM_NOW"])("accepts a verified elapsed %s end only for the exact Srihiw binding", async schedule_type => {
+    const observe = (extraBinding: AutomationVerifiedCreatorBinding, end: unknown, oldPatch = {}) => proof({
+      extraBinding, oldState: "ENABLE", oldPatch: { schedule_type, schedule_end_time: end, ...oldPatch },
+    }).read();
+    const elapsed = "2025-03-15 08:59:00";
+    await expect(observe(exactSrihiw, elapsed)).resolves.toBe(true);
+    await expect(observe(exactSrihiw, "2025-03-15 09:00:01")).resolves.toBe(false);
+    await expect(observe(exactSrihiw, null)).resolves.toBe(false);
+    await expect(observe(exactSrihiw, "2025-02-30 08:59:00")).resolves.toBeNull();
+    await expect(observe(exactSrihiw, elapsed, { tiktok_account_id: SRIHIW.tiktokAccountId })).resolves.toBeNull();
+    await expect(observe({ ...exactSrihiw, advertiserId: SRIHIW.advertiserId }, elapsed)).resolves.toBe(false);
+    await expect(observe({ ...exactSrihiw, tiktokAccountId: SRIHIW.tiktokAccountId }, elapsed)).resolves.toBe(false);
+    await expect(observe({ ...exactSrihiw, clientId: "nnshop5719" }, elapsed)).resolves.toBe(false);
   });
   it.each([
     { listPatch: (r: Record<string, unknown>[]) => [r[1]] },

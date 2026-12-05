@@ -61,7 +61,7 @@ function operation(session: CreatorContinuousAutoBudgetSession, target = Number(
 }
 
 describe("Ppan continuous Auto session", () => {
-  it("keeps older authority campaign-only until the exact owner row opts in, with no stop or re-arm", async () => {
+  it("preserves explicit follow authorization compatibility and never reactivates a stopped session", async () => {
     const h = setup();
     await h.web.ensureSchema(); await h.sessions.ensureSchema(); await h.sessions.ensureSchema();
     expect(await h.sessions.arm(arm({ followCampaigns: true }))).toBeNull();
@@ -69,7 +69,6 @@ describe("Ppan continuous Auto session", () => {
     await expect(h.db.query(`UPDATE creator_continuous_auto_budget_sessions
       SET previous_campaign_id=$2,campaign_moved_at=clock_timestamp() WHERE session_id=$1`, [legacy.sessionId, SUCCESSOR.campaignId]))
       .rejects.toMatchObject({ code: "23514" });
-    expect(await h.sessions.moveToCampaign(legacy, SUCCESSOR)).toBeNull();
     expect(await h.sessions.moveToCampaign({ ...legacy, followCampaigns: true }, SUCCESSOR)).toBeNull();
     expect(await h.sessions.enableCampaignFollow({ ...legacy, ownerId: legacy.ownerId + 1 })).toBeNull();
     expect(await h.sessions.enableCampaignFollow({ ...legacy, policyRevision: legacy.policyRevision + 1 })).toBeNull();
@@ -77,9 +76,34 @@ describe("Ppan continuous Auto session", () => {
     expect(await h.sessions.enableCampaignFollow(legacy)).toBeNull();
     const current = (await h.sessions.getActive())!;
     expect(current).toEqual({ ...legacy, followCampaigns: true });
+    expect(await h.sessions.moveToCampaign(legacy, SUCCESSOR)).toBeNull(); // stale flag
     await h.sessions.stop(current.ownerId, current.sessionId);
     expect(await h.sessions.moveToCampaign(current, SUCCESSOR)).toBeNull();
     expect(await h.sessions.getActive()).toBeNull();
+  });
+
+  it("moves an already-active persistent session without opt-in, re-arm, or a budget reservation", async () => {
+    const h = setup();
+    await h.web.ensureSchema(); await h.sessions.ensureSchema();
+    const nonPersistent = (await h.sessions.arm(arm()))!;
+    expect(await h.sessions.moveToCampaign(nonPersistent, SUCCESSOR)).toBeNull();
+    await h.sessions.stop(nonPersistent.ownerId, nonPersistent.sessionId);
+    const legacy = (await h.sessions.arm(followArm({ followCampaigns: undefined })))!;
+    expect(legacy.followCampaigns).toBeUndefined();
+    expect(await h.sessions.moveToCampaign({ ...legacy, nativeAutoOffAttested: false }, SUCCESSOR)).toBeNull();
+    expect(await h.sessions.moveToCampaign({ ...legacy, noConcurrentChangesAttested: false }, SUCCESSOR)).toBeNull();
+    expect(await h.sessions.moveToCampaign({ ...legacy, ownerId: legacy.ownerId + 1 }, SUCCESSOR)).toBeNull();
+    expect(await h.sessions.getActive()).toEqual(legacy);
+    const moved = (await h.sessions.moveToCampaign(legacy, SUCCESSOR))!;
+    expect(moved).toMatchObject({
+      sessionId: legacy.sessionId, ownerId: legacy.ownerId, authorizedAt: legacy.authorizedAt,
+      campaignId: SUCCESSOR.campaignId, previousCampaignId: legacy.campaignId, followCampaigns: true,
+      status: "ACTIVE", operationId: null, liveSessionId: null,
+    });
+    expect(await h.sessions.getLatest()).toEqual(moved);
+    expect((await h.db.query(`SELECT operation_id FROM creator_web_budget_operations`)).rows).toEqual([]);
+    expect((await h.db.query(`SELECT previous_campaign_id,campaign_id FROM creator_continuous_auto_budget_campaign_moves`)).rows)
+      .toEqual([{ previous_campaign_id: legacy.campaignId, campaign_id: SUCCESSOR.campaignId }]);
   });
 
   it("transfers only an exact settled session, resetting room/result proofs and preserving the old attempts", async () => {
@@ -119,7 +143,7 @@ describe("Ppan continuous Auto session", () => {
   it("isolates Creator authorization and blocks an unknown operation even after manual stop", async () => {
     const h = setup(), other = createCreatorContinuousAutoBudgetStore(h.database, "ashopbytheta");
     await h.web.ensureSchema(); await h.sessions.ensureSchema(); await other.ensureSchema();
-    const current = (await h.sessions.arm(followArm()))!;
+    const current = (await h.sessions.arm(followArm({ followCampaigns: undefined })))!;
     expect(await other.moveToCampaign(current, SUCCESSOR)).toBeNull();
     const write = operation(current, 300_000);
     await h.web.create(write);

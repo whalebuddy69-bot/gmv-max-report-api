@@ -407,7 +407,13 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
       if (!oldDetail || !nextDetail || at < started || at >= deadline || bangkokDay(checked) !== bangkokDay(new Date(started))) return null;
       if (old.operation_status === "DISABLE" || old.operation_status === "DELETE") return true;
       const start = oldDetail.schedule_start_time, end = oldDetail.schedule_end_time;
-      if (!["START_END", "SCHEDULE_START_END"].includes(String(oldDetail.schedule_type))) return false;
+      const fixed = oldDetail.schedule_type === "START_END" || oldDetail.schedule_type === "SCHEDULE_START_END";
+      // Match the existing discovery behavior only for this verified shared
+      // advertiser/Creator, where TikTok supplies an explicit FROM_NOW end.
+      const srihiwExplicitEnd = clientId === "srihiw" && binding.advertiserId === "7603349337834192912" &&
+        binding.tiktokAccountId === "7575733903139373057" &&
+        (oldDetail.schedule_type === "FROM_NOW" || oldDetail.schedule_type === "SCHEDULE_FROM_NOW") && end != null;
+      if (!fixed && !srihiwExplicitEnd) return false;
       if (!secondsStamp(start) || !secondsStamp(end) || end <= start) return null;
       return Date.parse(utcSecondsIso(end)) <= at;
     } catch { return null; }

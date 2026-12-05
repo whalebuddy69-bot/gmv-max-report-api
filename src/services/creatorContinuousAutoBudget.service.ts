@@ -154,16 +154,19 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, disco
   const waiting = (row: Session | null | undefined) => row?.status === "ACTIVE" && !row.operationId && row.liveSessionId === null && row.evidenceMode === LIVE_ROOM_SPEND_TREND;
   const canAutoDetect = () => canWaitForLive() && !!adapters.readAutoDetectContext && !!adapters.readScheduledLiveContext;
   const canFollowCampaigns = () => canAutoDetect() && typeof adapters.isPreviousCampaignInactive === "function";
-  const canEnableFollow = (row: Session | null | undefined): row is Session => canFollowCampaigns() && !!row &&
+  // Standing, owner-armed persistent Auto follows the Creator, not a single
+  // campaign. A handoff never re-arms, changes the owner, or activates stopped grants.
+  const canUseCampaignFollow = (row: Session | null | undefined): row is Session => canFollowCampaigns() && !!row &&
     row.evidenceMode === LIVE_ROOM_SPEND_TREND && row.autoDetectLive === true && row.keepAutoAcrossRooms === true &&
     row.nativeAutoOffAttested === true && row.noConcurrentChangesAttested === true && row.status === "ACTIVE" &&
-    row.operationId === null && row.lastOutcome !== "OUTCOME_UNKNOWN" && row.followCampaigns !== true;
+    row.operationId === null && row.lastOutcome !== "OUTCOME_UNKNOWN";
+  const canEnableFollow = (row: Session | null | undefined): row is Session => canUseCampaignFollow(row) && row.followCampaigns !== true;
   const preview = (ctx: WebBudgetContext, policy: WebBudgetPolicy, at: Date, rounding?: CreatorAutoBudgetRounding) =>
     previewCreatorAutoBudget({ now: at, context: ctx, policy, rounding });
   // Deliberately process-local. A restart or incomplete read requires a fresh
   // pair of minute polls; an old qualifying sample never survives a restart.
   let pulse: { key: string; at: number; spend: number; roomSpend?: number; exhausted: boolean } | undefined;
-  let lastTick: { sessionId: string; at: number; reason: string } | undefined;
+  let lastTick: { sessionId: string; at: number; reason: string; candidate?: string } | undefined;
   function observeTrend(row: Session, ctx: WebBudgetContext) {
     const timestamp = instant(ctx.observedAt), anchor = Math.max(instant(row.authorizedAt), row.lastVerifiedAt ? instant(row.lastVerifiedAt) : 0,
       row.campaignMovedAt ? instant(row.campaignMovedAt) : 0);
@@ -236,10 +239,7 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, disco
     const hold = (reason: PpanAutoTickReason, detail = reason as string, outcome: CheckOutcome = "NORMAL_HOLD") => ({
       reason, detail, outcome, readAt: null as string | null,
     });
-    if (!canFollowCampaigns() || row.followCampaigns !== true || row.keepAutoAcrossRooms !== true ||
-      row.evidenceMode !== LIVE_ROOM_SPEND_TREND || row.autoDetectLive !== true || row.status !== "ACTIVE" ||
-      row.operationId !== null || row.lastOutcome === "OUTCOME_UNKNOWN" || row.nativeAutoOffAttested !== true ||
-      row.noConcurrentChangesAttested !== true || !WEB_BUDGET_CAMPAIGN_ID.test(campaign) || campaign === row.campaignId) {
+    if (!canUseCampaignFollow(row) || !WEB_BUDGET_CAMPAIGN_ID.test(campaign) || campaign === row.campaignId) {
       return hold("CONTEXT_UNAVAILABLE", "CONTEXT_UNAVAILABLE", "CHECK_FAILED");
     }
     const oldInactive = await adapters.isPreviousCampaignInactive!(row.campaignId, campaign);
@@ -262,12 +262,9 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, disco
     const { settingsFingerprint, nonRoiSettingsFingerprint } = context;
     if (!validSettingsFingerprint(settingsFingerprint) || !validSettingsFingerprint(nonRoiSettingsFingerprint))
       return hold("CONTEXT_UNAVAILABLE", "CONTEXT_UNAVAILABLE", "CHECK_FAILED");
-    const blockers = scheduledBlockers(context, policy, fenced, now(), roundingFor(LIVE_ROOM_SPEND_TREND, true));
-    if (blockers.includes("NATIVE_AUTO_CONFLICT")) return hold("NATIVE_AUTO_CONFLICT");
-    if (blockers.includes("LINE_NOT_READY")) return hold("LINE_NOT_READY");
-    if (blockers.includes("SCHEDULED_CAP_TOO_LOW")) return hold("CAP_REACHED");
-    if (blockers.includes("SCHEDULED_TARGET_NOT_EXACT")) return hold("TARGET_UNAVAILABLE");
-    if (blockers.length) return hold("CONTEXT_UNAVAILABLE", "CONTEXT_UNAVAILABLE", "CHECK_FAILED");
+    if (context.nativeAutoState !== "DISABLED" && context.nativeAutoState !== "UNKNOWN") return hold("NATIVE_AUTO_CONFLICT");
+    // A valid but too-low cap or an unavailable LINE delivery path should not
+    // keep Auto on the retired campaign. Actual budget writes still enforce both.
     if (await ledger.hasFence(row.campaignId) !== false || await ledger.hasFence(campaign) !== false) return hold("WRITE_LOCKED");
     if (await legacyBusy()) return hold("LEGACY_BUSY");
     if (!await recheckOwner(row.ownerId, row.authorizedAt)) {
@@ -293,7 +290,8 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, disco
     const full = await read(campaign, LIVE_ROOM_SPEND_TREND, undefined, true).catch(() => null);
     const checked = full ?? await readDetected(campaign);
     const { context, policy, fenced } = checked, at = now();
-    const hold = (reason: PpanAutoTickReason, readOutcome: CheckOutcome, detail?: string) => ({ full: null, reason, detail, readOutcome });
+    const hold = (reason: PpanAutoTickReason, readOutcome: CheckOutcome, detail?: string,
+      firstSample?: { row: Session; context: WebBudgetContext }) => ({ full: null, reason, detail, readOutcome, firstSample });
     if (!context) return hold("CAMPAIGN_ENDED", "NORMAL_HOLD", "CAMPAIGN_NOT_VISIBLE");
     if (context.campaignId !== campaign || !freshContext(context, at) || !validAmount(context.budgetMinor) ||
       !validSettingsFingerprint(context.fingerprint) || !freshPolicy(policy, at)) return hold("CONTEXT_UNAVAILABLE", "CHECK_FAILED");
@@ -331,7 +329,10 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, disco
       const advanced = await sessions.advanceContinuousSession(row, { liveSessionId: room, lastBoundRoomStartedAt: start,
         budgetMinor: context.budgetMinor, fingerprint: context.fingerprint, settingsFingerprint,
         nonRoiSettingsFingerprint, policyRevision: policy.revision });
-      return advanced ? hold(room ? "SPEND_UPDATE_PENDING" : "LIVE_DELIVERY_UNVERIFIED", readOutcome) : hold("WRITE_LOCKED", "NORMAL_HOLD");
+      const firstSample = advanced && row.campaignMovedAt && row.liveSessionId === null && !row.lastBoundRoomStartedAt &&
+        full && current && readOutcome === "CHECK_VERIFIED" ? { row: advanced, context: full.context } : undefined;
+      return advanced ? hold(room ? "SPEND_UPDATE_PENDING" : "LIVE_DELIVERY_UNVERIFIED", readOutcome, undefined, firstSample)
+        : hold("WRITE_LOCKED", "NORMAL_HOLD");
     }
     if (!current || !room || !full || readOutcome === "CHECK_FAILED") return hold(current ? "SPEND_UPDATE_PENDING" : "LIVE_DELIVERY_UNVERIFIED", readOutcome);
     return { full, reason: "SPEND_UPDATE_PENDING" as const, detail: undefined, readOutcome };
@@ -352,11 +353,10 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, disco
       ...(waiting(own) ? { waitingForLive: true as const } : {}), ...(own.autoDetectLive ? { autoDetectLive: true as const } : {}),
       ...(own.allowExhaustedRecovery ? { allowExhaustedRecovery: true as const } : {}),
       ...(own.keepAutoAcrossRooms ? { keepAutoAcrossRooms: true as const } : {}),
-      ...(own.followCampaigns === true ? { followCampaigns: true as const, campaignId: own.campaignId,
+      ...(own.followCampaigns === true || canUseCampaignFollow(own) ? { followCampaigns: true as const, campaignId: own.campaignId,
         ...(own.previousCampaignId && own.campaignMovedAt ? { previousCampaignId: own.previousCampaignId, campaignMovedAt: own.campaignMovedAt } : {}) } : {}) } : null;
     const base = { clientId, strategy: "continuous" as const, mode: currentMode, grant: null, continuousSession,
       ...(evidence !== "verified-room" ? { evidenceMode: evidence } : {}),
-      ...(currentMode === "live" && canEnableFollow(own) ? { canEnableCampaignFollow: true as const } : {}),
       canStop: !!own && own.status !== "STOPPED" };
     if (view === "summary") {
       let overviewState: AutoBudgetOverviewState = null;
@@ -374,8 +374,9 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, disco
       if (view === "detect-live" && campaign &&
         own?.status === "ACTIVE" && own.keepAutoAcrossRooms && !own.operationId && campaign !== own.campaignId &&
         WEB_BUDGET_CAMPAIGN_ID.test(campaign) && WEB_BUDGET_CAMPAIGN_ID.test(own.campaignId)) {
-        return { ...base, canArm: false, preview: null, blockers: ["CAMPAIGN_CHANGED",
-          ...(own.followCampaigns === true ? ["CAMPAIGN_FOLLOW_WAITING"] : [])],
+        const following = canUseCampaignFollow(own);
+        const detail = following && lastTick?.candidate === campaign && recentTick && recentTick !== "CAMPAIGN_FOLLOW_WAITING" ? [recentTick] : [];
+        return { ...base, canArm: false, preview: null, blockers: following ? ["CAMPAIGN_FOLLOW_WAITING", ...detail] : ["CAMPAIGN_CHANGED"],
           campaignChange: { previousCampaignId: own.campaignId, currentCampaignId: campaign } };
       }
       if (!campaign || (own?.status === "ACTIVE" && own.keepAutoAcrossRooms && campaign !== own.campaignId)) {
@@ -454,7 +455,7 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, disco
         projectedClientSpendMinor: verdict.status === "WOULD_INCREASE" ? verdict.projectedClientSpendMinor : null,
         observedAt: context.observedAt }, blockers: reasons };
     } catch (error) { return { ...base, canArm: false, preview: null,
-      blockers: [own?.followCampaigns === true && campaignSelectionAmbiguous(error) ? "CAMPAIGN_FOLLOW_AMBIGUOUS" : "CONTEXT_UNAVAILABLE"] }; }
+      blockers: [canUseCampaignFollow(own) && campaignSelectionAmbiguous(error) ? "CAMPAIGN_FOLLOW_AMBIGUOUS" : "CONTEXT_UNAVAILABLE"] }; }
   }
 
   async function arm(ownerId: number, input: ArmInput, recheckOperator: () => Promise<boolean>) {
@@ -562,7 +563,7 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, disco
     busy = true;
     const tickStartedAt = now().toISOString();
     let reason: PpanAutoTickReason = "ERROR", sessionId: string | null = null, lastValidReadAt: string | null = null;
-    let publicDetail: string | undefined;
+    let publicDetail: string | undefined, followCandidate: string | undefined;
     let checkHealth: CreatorAutoCheckObservation | undefined;
     try {
       const row = await sessions.getLatest();
@@ -586,7 +587,7 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, disco
       let campaign: string | null;
       try { campaign = await discover(); }
       catch (error) {
-        if (row.followCampaigns === true && campaignSelectionAmbiguous(error)) {
+        if (canUseCampaignFollow(row) && campaignSelectionAmbiguous(error)) {
           pulse = undefined;
           reason = "CAMPAIGN_ENDED";
           publicDetail = "CAMPAIGN_FOLLOW_AMBIGUOUS";
@@ -597,7 +598,8 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, disco
       }
       if (campaign !== row.campaignId) {
         pulse = undefined; reason = "CAMPAIGN_ENDED";
-        if (row.followCampaigns === true && campaign && WEB_BUDGET_CAMPAIGN_ID.test(campaign)) {
+        if (canUseCampaignFollow(row) && campaign && WEB_BUDGET_CAMPAIGN_ID.test(campaign)) {
+          followCandidate = campaign;
           const followed = await followVerifiedCampaign(row, campaign);
           reason = followed.reason;
           publicDetail = followed.detail;
@@ -617,7 +619,9 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, disco
       const tracking = persistent ? await trackPersistent(row, campaign) : null;
       if (checkHealth && tracking) checkHealth.outcome = tracking.readOutcome;
       if (tracking && !tracking.full) {
-        pulse = undefined; reason = tracking.reason; publicDetail = tracking.detail; return;
+        pulse = undefined;
+        if (tracking.firstSample) observeTrend(tracking.firstSample.row, tracking.firstSample.context);
+        reason = tracking.reason; publicDetail = tracking.detail; return;
       }
       const detectedFull = tracking?.full ?? (autoDetect && !waiting(row)
         ? await read(campaign, evidence, row.liveSessionId ?? undefined, true).catch(() => null) : null);
@@ -757,7 +761,7 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, disco
       const display = publicDetail ?? (["AUTO_DISABLED", "CONTEXT_UNAVAILABLE", "NATIVE_AUTO_CONFLICT", "LINE_NOT_READY", "WRITE_LOCKED",
         "LIVE_DELIVERY_UNVERIFIED", "SPEND_UPDATE_PENDING", "SPEND_TREND_PENDING", "BELOW_THRESHOLD", "CAP_REACHED", "TARGET_UNAVAILABLE",
         "LEGACY_BUSY"].includes(reason) ? reason : undefined);
-      lastTick = sessionId && display ? { sessionId, at: now().getTime(), reason: display } : undefined;
+      lastTick = sessionId && display ? { sessionId, at: now().getTime(), reason: display, candidate: followCandidate } : undefined;
       await Promise.all([
         observeTick?.({ checkedAt: now().toISOString(), reason, sessionId, lastValidReadAt }).catch(() => undefined),
         checkHealth && observeCheckHealth?.(checkHealth).catch(() => undefined),

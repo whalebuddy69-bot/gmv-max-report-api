@@ -811,7 +811,7 @@ export function createCreatorContinuousAutoBudgetStore(database: CreatorWebBudge
       });
     },
     async moveToCampaign(session: CreatorContinuousAutoBudgetSession, next: CreatorContinuousAutoBudgetCampaignMove) {
-      if (!validSession(session) || !session.followCampaigns || session.status !== "ACTIVE" || session.operationId !== null ||
+      if (!validSession(session) || session.keepAutoAcrossRooms !== true || session.status !== "ACTIVE" || session.operationId !== null ||
         session.lastOutcome === "OUTCOME_UNKNOWN" || !identifier(next.campaignId, WEB_BUDGET_CAMPAIGN_ID) ||
         next.campaignId === session.campaignId || next.campaignId === session.previousCampaignId ||
         !positive(next.budgetMinor, WEB_BUDGET_MAX_MINOR) || !positive(next.policyRevision) || next.policyRevision < session.policyRevision ||
@@ -819,21 +819,22 @@ export function createCreatorContinuousAutoBudgetStore(database: CreatorWebBudge
         !identifier(next.settingsFingerprint, FINGERPRINT) || !identifier(next.nonRoiSettingsFingerprint, FINGERPRINT)) return null;
       return run(async runner => {
         if (!await lockFollowWriter(runner)) return null;
-        // Keep the original operator/session and its attempt audit. Start
-        // detached: a new room and new spend proof must be established later.
+        // Record the transition and its follow state together. An already
+        // active persistent session needs no separate update or re-arm.
+        // Keep its operator and attempt history, but start detached from LIVE.
         const moved = one(await runner.query(`UPDATE ${SESSION} s
-          SET campaign_id=$17,baseline_budget_minor=$18,baseline_fingerprint=$19,baseline_settings_fingerprint=$20,
+          SET follow_campaigns=true,campaign_id=$17,baseline_budget_minor=$18,baseline_fingerprint=$19,baseline_settings_fingerprint=$20,
             baseline_non_roi_settings_fingerprint=$21,policy_revision=$22::bigint,previous_campaign_id=$3,
             campaign_moved_at=date_trunc('milliseconds',clock_timestamp()),live_session_id=NULL,last_bound_room_started_at=NULL,
             last_verified_at=NULL,last_outcome=NULL,updated_at=clock_timestamp()
-          WHERE ${EXACT_FOLLOW} AND s.follow_campaigns AND $22::bigint>=s.policy_revision
+          WHERE ${EXACT_FOLLOW} AND s.follow_campaigns=$23::boolean AND $22::bigint>=s.policy_revision
             ${followWriterAllows("$17::text")}
             AND NOT EXISTS(SELECT 1 FROM ${CAMPAIGN_MOVES} m WHERE m.session_id=s.session_id AND m.client_id=s.client_id
               AND (m.campaign_id=$17 OR m.previous_campaign_id=$17))
             AND NOT EXISTS(SELECT 1 FROM creator_continuous_auto_budget_attempts a WHERE a.client_id=s.client_id
               AND a.campaign_id=$17 AND a.baseline_fingerprint=$19 AND NOT a.retry_released)
           RETURNING s.*`, [...followArgs(session), next.campaignId, next.budgetMinor, next.fingerprint, next.settingsFingerprint,
-          next.nonRoiSettingsFingerprint, next.policyRevision]));
+          next.nonRoiSettingsFingerprint, next.policyRevision, session.followCampaigns === true]));
         if (!moved) return null;
         const audit = rows(await runner.query(`INSERT INTO ${CAMPAIGN_MOVES}
           (session_id,client_id,previous_campaign_id,campaign_id,moved_at) VALUES ($1::uuid,'punpan_020',$2,$3,$4::timestamptz)
