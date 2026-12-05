@@ -63,12 +63,12 @@ describe("read-only proof of a later replacement Creator campaign", () => {
     await expect(proof({ oldState: "ENABLE", oldEnd: "2025-03-15 08:59:00" }).read()).resolves.toBe(true);
     await expect(proof({ oldState: "ENABLE", oldEnd: "2025-03-15 09:00:01" }).read()).resolves.toBe(false);
     await expect(proof({ oldState: "ENABLE", oldEnd: "2025-03-15 08:59:00", oldPatch: { schedule_type: "SCHEDULE_FROM_NOW" } }).read()).resolves.toBe(false);
+    await expect(proof({ oldState: "ENABLE", oldEnd: "" }).read()).resolves.toBeNull();
   });
   it.each([
     { listPatch: (r: Record<string, unknown>[]) => [r[1]] },
     { listPatch: (r: Record<string, unknown>[]) => [r[1], r[1]] },
     { listPatch: (r: Record<string, unknown>[]) => [r[0], { ...r[1], create_time: undefined }] },
-    { listPatch: (r: Record<string, unknown>[]) => [r[0], { ...r[1], create_time: r[0].create_time }] },
     { listPatch: (r: Record<string, unknown>[]) => [r[0], { ...r[1], advertiser_id: OTHER_CAMPAIGN }] },
     { oldPatch: { operation_status: "ENABLE" } },
     { oldPatch: { modify_time: "2025-03-15 08:59:00" } },
@@ -76,11 +76,18 @@ describe("read-only proof of a later replacement Creator campaign", () => {
     { nextPatch: { tiktok_account_id: OTHER_CAMPAIGN } },
     { nextPatch: { identity_list: [{ identity_id: "some-other-creator" }] } },
   ])("fails closed with ambiguous or conflicting pair evidence %#", async input => {
-    await expect(proof(input).read()).resolves.toBe(false);
+    await expect(proof(input).read()).resolves.toBeNull();
+  });
+  it("distinguishes an existing older campaign from a failed TikTok read", async () => {
+    const old = proof({ listPatch: r => [r[0], { ...r[1], create_time: r[0].create_time }] });
+    await expect(old.read()).resolves.toBe(false);
+    const unavailable = proof();
+    unavailable.request.mockRejectedValueOnce(new Error("transport unavailable"));
+    await expect(unavailable.read()).resolves.toBeNull();
   });
   it("does not probe disabled scopes or same-campaign moves", async () => {
     const h = proof({ readEnabled: false });
-    await expect(h.read()).resolves.toBe(false); expect(h.request).not.toHaveBeenCalled();
+    await expect(h.read()).resolves.toBeNull(); expect(h.request).not.toHaveBeenCalled();
     const open = proof();
     await expect(open.adapter.isPreviousCampaignInactive!(oldId, oldId)).resolves.toBe(false);
     expect(open.request).not.toHaveBeenCalled();

@@ -242,8 +242,10 @@ export function createCreatorContinuousAutoBudgetService({ mode, discover, disco
       row.noConcurrentChangesAttested !== true || !WEB_BUDGET_CAMPAIGN_ID.test(campaign) || campaign === row.campaignId) {
       return hold("CONTEXT_UNAVAILABLE", "CONTEXT_UNAVAILABLE", "CHECK_FAILED");
     }
-    if (await adapters.isPreviousCampaignInactive!(row.campaignId, campaign) !== true)
+    const oldInactive = await adapters.isPreviousCampaignInactive!(row.campaignId, campaign);
+    if (oldInactive === false)
       return hold("CAMPAIGN_ENDED", "CAMPAIGN_FOLLOW_WAITING_OLD");
+    if (oldInactive !== true) return hold("CONTEXT_UNAVAILABLE", "CONTEXT_UNAVAILABLE", "CHECK_FAILED");
     // The authoritative inventory may have changed since the first poll. Read
     // it independently, before taking the final short-lived exact cap snapshot.
     try {

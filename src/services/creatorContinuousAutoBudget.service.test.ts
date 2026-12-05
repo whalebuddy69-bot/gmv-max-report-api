@@ -129,7 +129,7 @@ function fixture(mode: "shadow" | "live" = "live", evidence: ContinuousEvidence 
       liveDeliveryState: context.liveDeliveryState, liveSessionId: context.liveSessionId, liveSessionStartedAt: context.liveSessionStartedAt,
       roomReportEmpty: context.roomReportEmpty })),
       readScheduledLiveContext: vi.fn(async () => context) } : {}),
-    ...(campaignFollow ? { isPreviousCampaignInactive: vi.fn(async (_old: string, _next: string) => true) } : {}),
+    ...(campaignFollow ? { isPreviousCampaignInactive: vi.fn(async (_old: string, _next: string): Promise<boolean | null> => true) } : {}),
     acquireLease: vi.fn(async operationId => ({ ...policy, locked: true, operationId, expiresAt: ts(clock + 60_000) })),
     finishLease: vi.fn(async (operationId, outcome) => { if (outcome === "APPLIED_VERIFIED") lineOutbox.add(operationId); }),
     cancelNotSent: vi.fn(async () => undefined),
@@ -239,12 +239,13 @@ describe("explicit Creator-level campaign follow", () => {
     expect(f.dispatch).not.toHaveBeenCalled();
   });
 
-  it.each(["old-still-active", "native-auto-on", "policy-locked", "fenced", "line-not-ready", "cap-too-low", "recovery-pin",
+  it.each(["old-still-active", "provider-proof-unavailable", "native-auto-on", "policy-locked", "fenced", "line-not-ready", "cap-too-low", "recovery-pin",
     "invalid-candidate", "known-ambiguous", "changed-selection"] as const)("holds an enabled intent safely for %s", async kind => {
     const f = make();
     await f.armPersistent(ROOM, true);
     switchToCandidate(f);
     if (kind === "old-still-active") vi.mocked(f.adapters.isPreviousCampaignInactive!).mockResolvedValueOnce(false);
+    if (kind === "provider-proof-unavailable") vi.mocked(f.adapters.isPreviousCampaignInactive!).mockResolvedValueOnce(null);
     if (kind === "native-auto-on") f.refresh(0, { nativeAutoState: "ENABLED" });
     if (kind === "policy-locked") f.setPolicy({ locked: true });
     if (kind === "fenced") vi.mocked(f.ledger.hasFence).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
@@ -259,6 +260,11 @@ describe("explicit Creator-level campaign follow", () => {
     if (kind === "known-ambiguous") {
       expect(await f.service.status(true, OWNER, "detect-live")).toMatchObject({ blockers: ["CAMPAIGN_FOLLOW_AMBIGUOUS"] });
       expect(f.observeCheckHealth).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: "NORMAL_HOLD" }));
+    }
+    if (kind === "old-still-active" || kind === "provider-proof-unavailable") {
+      expect(f.observeCheckHealth).toHaveBeenLastCalledWith(expect.objectContaining({
+        outcome: kind === "old-still-active" ? "NORMAL_HOLD" : "CHECK_FAILED",
+      }));
     }
     expect(f.sessions.moveToCampaign).not.toHaveBeenCalled();
     expect(f.sessions.stop).not.toHaveBeenCalled();

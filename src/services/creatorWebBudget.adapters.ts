@@ -355,7 +355,7 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
     return preArmContext(expectedCampaignId, await token(), startedAt);
   }
 
-  async function isPreviousCampaignInactive(oldCampaignId: string, nextCampaignId: string): Promise<boolean> {
+  async function isPreviousCampaignInactive(oldCampaignId: string, nextCampaignId: string): Promise<boolean | null> {
     try {
       checkScheduledScope(oldCampaignId);
       checkScheduledScope(nextCampaignId);
@@ -371,19 +371,21 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
       const list = await getTikTokData(listUrl, accessToken, deadline), page = object(list.page_info);
       if ((list.advertiser_id !== undefined && list.advertiser_id !== binding.advertiserId) || page.page !== 1 ||
         (page.page_size !== undefined && page.page_size !== 100) || page.total_page !== 1 || page.total_number !== 2 ||
-        !Array.isArray(list.list) || list.list.length !== 2) return false;
+        !Array.isArray(list.list) || list.list.length !== 2) return null;
       const rows = new Map<string, Data>(), allowed = new Set([oldCampaignId, nextCampaignId]);
       for (const raw of list.list) {
         const row = object(raw);
         if (typeof row.campaign_id !== "string" || !allowed.has(row.campaign_id) || rows.has(row.campaign_id) ||
           row.advertiser_id !== binding.advertiserId || !secondsStamp(row.create_time) || !secondsStamp(row.modify_time) ||
-          row.modify_time < row.create_time) return false;
+          row.modify_time < row.create_time) return null;
         rows.set(row.campaign_id, row);
       }
       const old = rows.get(oldCampaignId)!, next = rows.get(nextCampaignId)!;
-      if (!secondsStamp(old.create_time) || !secondsStamp(next.create_time) || old.create_time >= next.create_time ||
-        Date.parse(utcSecondsIso(next.create_time)) > now().getTime() || next.operation_status !== "ENABLE" ||
-        !["ENABLE", "DISABLE", "DELETE"].includes(String(old.operation_status))) return false;
+      if (!secondsStamp(old.create_time) || !secondsStamp(next.create_time) ||
+        Date.parse(utcSecondsIso(next.create_time)) > now().getTime() ||
+        !["ENABLE", "DISABLE", "DELETE"].includes(String(old.operation_status)) ||
+        !["ENABLE", "DISABLE", "DELETE"].includes(String(next.operation_status))) return null;
+      if (old.create_time >= next.create_time || next.operation_status !== "ENABLE") return false;
       // The list is a positive status observation, not a missing-row inference.
       // Both detail records must independently echo the same no-Shop Creator.
       async function detail(campaignId: string, row: Data) {
@@ -402,12 +404,13 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
       }
       const [oldDetail, nextDetail] = await Promise.all([detail(oldCampaignId, old), detail(nextCampaignId, next)]);
       const checked = now(), at = checked.getTime();
-      if (!oldDetail || !nextDetail || at < started || at >= deadline || bangkokDay(checked) !== bangkokDay(new Date(started))) return false;
+      if (!oldDetail || !nextDetail || at < started || at >= deadline || bangkokDay(checked) !== bangkokDay(new Date(started))) return null;
       if (old.operation_status === "DISABLE" || old.operation_status === "DELETE") return true;
       const start = oldDetail.schedule_start_time, end = oldDetail.schedule_end_time;
-      return ["START_END", "SCHEDULE_START_END"].includes(String(oldDetail.schedule_type)) &&
-        secondsStamp(start) && secondsStamp(end) && end > start && Date.parse(utcSecondsIso(end)) <= at;
-    } catch { return false; }
+      if (!["START_END", "SCHEDULE_START_END"].includes(String(oldDetail.schedule_type))) return false;
+      if (!secondsStamp(start) || !secondsStamp(end) || end <= start) return null;
+      return Date.parse(utcSecondsIso(end)) <= at;
+    } catch { return null; }
   }
 
   async function readAutoDetectContext(expectedCampaignId: string, expectedLiveSessionId?: string): Promise<(WebBudgetPreArmContext & WebBudgetRoomEvidence) | null> {
