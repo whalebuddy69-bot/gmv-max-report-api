@@ -23,6 +23,70 @@ const SCHEDULED_SCOPES = [["punpan_020", {}], ["srihiw", { extra: true }], ["nns
   ["bubpa_shop189", { extraClient: "bubpa_shop189" }], ["koolkool888", { extraClient: "koolkool888" }], ["boomkan", { extraClient: "boomkan" }],
   ["luckyandrich59", { extraClient: "luckyandrich59" }], ["allmars77", { extraClient: "allmars77" }]] as const;
 
+describe("read-only proof of a later replacement Creator campaign", () => {
+  const oldId = CAMPAIGN, nextId = OTHER_CAMPAIGN, binding = CREATOR_BINDING;
+  function proof({ oldState = "DISABLE", oldEnd, listPatch, oldPatch, nextPatch, readEnabled = true }: {
+    oldState?: string; oldEnd?: string; listPatch?: (rows: Record<string, unknown>[]) => unknown[];
+    oldPatch?: Record<string, unknown>; nextPatch?: Record<string, unknown>; readEnabled?: boolean;
+  } = {}) {
+    const old = { advertiser_id: binding.advertiserId, campaign_id: oldId, operation_status: oldState,
+      create_time: "2025-03-14 00:00:00", modify_time: "2025-03-15 08:55:00" };
+    const next = { ...old, campaign_id: nextId, operation_status: "ENABLE", create_time: "2025-03-15 08:56:00",
+      modify_time: "2025-03-15 08:56:00" };
+    const detail = (x: typeof old) => ({ ...x, shopping_ads_type: "LIVE", store_id: "0", store_authorized_bc_id: "0",
+      identity_list: [{ identity_id: binding.identityId, identity_type: binding.identityType, identity_authorized_bc_id: binding.identityAuthorizedBcId }],
+      schedule_type: "SCHEDULE_START_END", schedule_start_time: "2025-03-14 01:00:00", schedule_end_time: oldEnd ?? "2025-03-16 00:00:00" });
+    const request = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input));
+      expect(init?.method).toBe("GET"); expect(init?.body).toBeUndefined(); expect(init?.redirect).toBe("error");
+      expect(url.origin).toBe("https://business-api.tiktok.com");
+      expect(url.searchParams.get("advertiser_id")).toBe(binding.advertiserId);
+      if (url.pathname.endsWith("/gmv_max/campaign/get/")) {
+        expect(JSON.parse(url.searchParams.get("filtering")!)).toEqual({ gmv_max_promotion_types: ["LIVE_GMV_MAX"], campaign_ids: [oldId, nextId] });
+        expect(JSON.parse(url.searchParams.get("fields")!)).toContain("create_time");
+        return Response.json({ code: 0, data: { list: listPatch ? listPatch([old, next]) : [old, next], page_info: pageInfo(2) } });
+      }
+      const id = url.searchParams.get("campaign_id");
+      expect([oldId, nextId]).toContain(id);
+      return Response.json({ code: 0, data: id === oldId ? { ...detail(old), ...oldPatch } : { ...detail(next), ...nextPatch } });
+    });
+    const adapter = createCreatorWebBudgetAdapters({ loadToken: async () => TOKEN, fetchImpl: request,
+      env: { CREATOR_READ_ENABLED: String(readEnabled) }, now: () => new Date(NOW) });
+    return { read: () => adapter.isPreviousCampaignInactive!(oldId, nextId), request, adapter };
+  }
+  it.each(["DISABLE", "DELETE"])("accepts a later exact candidate when the prior exact campaign is %s", async oldState => {
+    const h = proof({ oldState });
+    await expect(h.read()).resolves.toBe(true);
+    expect(h.request).toHaveBeenCalledTimes(3);
+  });
+  it("allows only a proven elapsed fixed schedule when the old switch remains enabled", async () => {
+    await expect(proof({ oldState: "ENABLE", oldEnd: "2025-03-15 08:59:00" }).read()).resolves.toBe(true);
+    await expect(proof({ oldState: "ENABLE", oldEnd: "2025-03-15 09:00:01" }).read()).resolves.toBe(false);
+    await expect(proof({ oldState: "ENABLE", oldEnd: "2025-03-15 08:59:00", oldPatch: { schedule_type: "SCHEDULE_FROM_NOW" } }).read()).resolves.toBe(false);
+  });
+  it.each([
+    { listPatch: (r: Record<string, unknown>[]) => [r[1]] },
+    { listPatch: (r: Record<string, unknown>[]) => [r[1], r[1]] },
+    { listPatch: (r: Record<string, unknown>[]) => [r[0], { ...r[1], create_time: undefined }] },
+    { listPatch: (r: Record<string, unknown>[]) => [r[0], { ...r[1], create_time: r[0].create_time }] },
+    { listPatch: (r: Record<string, unknown>[]) => [r[0], { ...r[1], advertiser_id: OTHER_CAMPAIGN }] },
+    { oldPatch: { operation_status: "ENABLE" } },
+    { oldPatch: { modify_time: "2025-03-15 08:59:00" } },
+    { nextPatch: { store_id: OTHER_CAMPAIGN } },
+    { nextPatch: { tiktok_account_id: OTHER_CAMPAIGN } },
+    { nextPatch: { identity_list: [{ identity_id: "some-other-creator" }] } },
+  ])("fails closed with ambiguous or conflicting pair evidence %#", async input => {
+    await expect(proof(input).read()).resolves.toBe(false);
+  });
+  it("does not probe disabled scopes or same-campaign moves", async () => {
+    const h = proof({ readEnabled: false });
+    await expect(h.read()).resolves.toBe(false); expect(h.request).not.toHaveBeenCalled();
+    const open = proof();
+    await expect(open.adapter.isPreviousCampaignInactive!(oldId, oldId)).resolves.toBe(false);
+    expect(open.request).not.toHaveBeenCalled();
+  });
+});
+
 describe("Auto failed-check LINE handoff", () => {
   const event = { incidentId: OP, advertiserName: "บัญชีโฆษณา Kool", tiktokUsername: "koolkool888" };
   const env = { CREATOR_WEB_POLICY_BRIDGE_KEY: KEY };

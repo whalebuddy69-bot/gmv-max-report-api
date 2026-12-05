@@ -92,6 +92,7 @@ export function createCreatorWebBudgetRuntime() {
       const configured = configuredCreatorAutoBudgetMode();
       return configured === "live" && process.env.CREATOR_AUTO_BUDGET_PPAN_CONTINUOUS_LIVE_ENABLED !== "true" ? "shadow" : configured;
     }, discover: async () => (await ppanReader()).campaign?.campaignId ?? null,
+    discoverFresh: async () => (await createCreatorReader({ loadToken: loadCreatorToken })()).campaign?.campaignId ?? null,
     legacyBusy: () => legacyBusy("punpan_020") });
   async function legacyBusy(clientId: ContinuousCreatorBudgetScope) {
     if (!isLegacyAutoBudgetScope(clientId)) return false; // no legacy grant schema or route ever included this scope
@@ -126,7 +127,9 @@ export function createCreatorWebBudgetRuntime() {
           if (isVerifiedRoomCreator(clientId) || clientId === "nnshop5719") return configured;
           return configuredCreatorSpendTrendLive(process.env, clientId) ? "live" : configured === "shadow" ? "shadow" : "disabled";
         },
-        discover: async () => (await reader()).campaign?.campaignId ?? null, legacyBusy: () => legacyBusy(clientId) });
+        discover: async () => (await reader()).campaign?.campaignId ?? null,
+        discoverFresh: async () => (await createExtraCreatorReader({ loadToken }, clientId, binding)()).campaign?.campaignId ?? null,
+        legacyBusy: () => legacyBusy(clientId) });
       continuousScopes.push({ id: clientId, store: scopedSessions, service: scopedAuto });
       const myu = clientId === "myushop4" ? (() => {
         const enabled = () => myuRecoveryReady && process.env.CREATOR_BUDGET_MYUSHOP4_RECOVERY_ENABLED === "true" && scheduledLive("myushop4");

@@ -355,6 +355,61 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
     return preArmContext(expectedCampaignId, await token(), startedAt);
   }
 
+  async function isPreviousCampaignInactive(oldCampaignId: string, nextCampaignId: string): Promise<boolean> {
+    try {
+      checkScheduledScope(oldCampaignId);
+      checkScheduledScope(nextCampaignId);
+      if (oldCampaignId === nextCampaignId) return false;
+      const started = now().getTime(), deadline = started + 12_000;
+      const accessToken = await token();
+      const listUrl = new URL(TIKTOK + LIST);
+      listUrl.searchParams.set("advertiser_id", binding.advertiserId);
+      listUrl.searchParams.set("filtering", JSON.stringify({ gmv_max_promotion_types: ["LIVE_GMV_MAX"],
+        campaign_ids: [oldCampaignId, nextCampaignId] }));
+      listUrl.searchParams.set("fields", JSON.stringify(["advertiser_id", "campaign_id", "operation_status", "create_time", "modify_time"]));
+      listUrl.searchParams.set("page", "1"); listUrl.searchParams.set("page_size", "100");
+      const list = await getTikTokData(listUrl, accessToken, deadline), page = object(list.page_info);
+      if ((list.advertiser_id !== undefined && list.advertiser_id !== binding.advertiserId) || page.page !== 1 ||
+        (page.page_size !== undefined && page.page_size !== 100) || page.total_page !== 1 || page.total_number !== 2 ||
+        !Array.isArray(list.list) || list.list.length !== 2) return false;
+      const rows = new Map<string, Data>(), allowed = new Set([oldCampaignId, nextCampaignId]);
+      for (const raw of list.list) {
+        const row = object(raw);
+        if (typeof row.campaign_id !== "string" || !allowed.has(row.campaign_id) || rows.has(row.campaign_id) ||
+          row.advertiser_id !== binding.advertiserId || !secondsStamp(row.create_time) || !secondsStamp(row.modify_time) ||
+          row.modify_time < row.create_time) return false;
+        rows.set(row.campaign_id, row);
+      }
+      const old = rows.get(oldCampaignId)!, next = rows.get(nextCampaignId)!;
+      if (!secondsStamp(old.create_time) || !secondsStamp(next.create_time) || old.create_time >= next.create_time ||
+        Date.parse(utcSecondsIso(next.create_time)) > now().getTime() || next.operation_status !== "ENABLE" ||
+        !["ENABLE", "DISABLE", "DELETE"].includes(String(old.operation_status))) return false;
+      // The list is a positive status observation, not a missing-row inference.
+      // Both detail records must independently echo the same no-Shop Creator.
+      async function detail(campaignId: string, row: Data) {
+        const data = await providerGet(INFO, campaignId, accessToken, deadline);
+        const identity = Array.isArray(data.identity_list) && data.identity_list.length === 1 ? object(data.identity_list[0]) : null;
+        if (data.advertiser_id !== binding.advertiserId || data.campaign_id !== campaignId || data.shopping_ads_type !== "LIVE" ||
+          data.operation_status !== row.operation_status || data.store_id !== "0" || data.store_authorized_bc_id !== "0" ||
+          (data.modify_time !== undefined && data.modify_time !== row.modify_time) ||
+          (data.create_time !== undefined && data.create_time !== row.create_time) ||
+          !identity || identity.identity_id !== binding.identityId || identity.identity_type !== binding.identityType ||
+          identity.identity_authorized_bc_id !== binding.identityAuthorizedBcId ||
+          (identity.advertiser_id !== undefined && identity.advertiser_id !== binding.advertiserId) ||
+          !noShop(identity.store_id) || !noShop(identity.identity_authorized_shop_id) ||
+          [data.tiktok_account_id, identity.tiktok_account_id].some(value => value !== undefined && value !== binding.tiktokAccountId)) return null;
+        return data;
+      }
+      const [oldDetail, nextDetail] = await Promise.all([detail(oldCampaignId, old), detail(nextCampaignId, next)]);
+      const checked = now(), at = checked.getTime();
+      if (!oldDetail || !nextDetail || at < started || at >= deadline || bangkokDay(checked) !== bangkokDay(new Date(started))) return false;
+      if (old.operation_status === "DISABLE" || old.operation_status === "DELETE") return true;
+      const start = oldDetail.schedule_start_time, end = oldDetail.schedule_end_time;
+      return ["START_END", "SCHEDULE_START_END"].includes(String(oldDetail.schedule_type)) &&
+        secondsStamp(start) && secondsStamp(end) && end > start && Date.parse(utcSecondsIso(end)) <= at;
+    } catch { return false; }
+  }
+
   async function readAutoDetectContext(expectedCampaignId: string, expectedLiveSessionId?: string): Promise<(WebBudgetPreArmContext & WebBudgetRoomEvidence) | null> {
     checkScheduledScope(expectedCampaignId, expectedLiveSessionId);
     const startedAt = now().toISOString(), accessToken = await token();
@@ -405,7 +460,7 @@ export function createCreatorWebBudgetAdapters({ loadToken, fetchImpl = fetch, n
 
   return {
     async readPolicy() { return checkedPolicy(await policyRequest(""), now()); },
-    ...(allowsScheduledCreatorAuto(clientId) ? { readPreArmContext, readScheduledLiveContext, readAutoDetectContext } : {}),
+    ...(allowsScheduledCreatorAuto(clientId) ? { readPreArmContext, readScheduledLiveContext, readAutoDetectContext, isPreviousCampaignInactive } : {}),
     async acquireLease(operationId, revision, autoBudget, campaignId) {
       if (!UUID.test(operationId) || !positive(revision)) unverified();
       if (campaignId !== undefined && (!isCreatorBudgetRecoveryClient(clientId) || !ID.test(campaignId))) unverified();

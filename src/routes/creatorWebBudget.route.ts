@@ -205,7 +205,9 @@ export function createCreatorWebBudgetRouter({ viewerIds, operatorIds, service, 
     const roomFields = [...base, "expectedLiveSessionId", "nativeAutoOff", "noConcurrentChanges", "evidenceMode"];
     const detectFields = [...roomFields, "autoDetectLive"];
     const recoveryFields = [...detectFields, "allowExhaustedRecovery"];
-    const persistentWithRecovery = fields(value, [...recoveryFields, "keepAutoAcrossRooms"]) &&
+    const followCampaigns = fields(value, [...recoveryFields, "keepAutoAcrossRooms", "followCampaigns"]) &&
+      value.followCampaigns === true && value.keepAutoAcrossRooms === true && value.autoDetectLive === true && value.allowExhaustedRecovery === true;
+    const persistentWithRecovery = followCampaigns || fields(value, [...recoveryFields, "keepAutoAcrossRooms"]) &&
       value.keepAutoAcrossRooms === true && value.autoDetectLive === true && value.allowExhaustedRecovery === true;
     const keepAutoAcrossRooms = persistentWithRecovery || fields(value, [...detectFields, "keepAutoAcrossRooms"]) &&
       value.keepAutoAcrossRooms === true && value.autoDetectLive === true;
@@ -226,7 +228,8 @@ export function createCreatorWebBudgetRouter({ viewerIds, operatorIds, service, 
         evidenceMode: LIVE_ROOM_SPEND_TREND, nativeAutoOff: true, noConcurrentChanges: true,
         ...(newDetection ? { autoDetectLive: true as const } : {}),
         ...(exhaustedRecovery ? { allowExhaustedRecovery: true as const } : {}),
-        ...(keepAutoAcrossRooms ? { keepAutoAcrossRooms: true as const } : {}) }, () => recheck(req, id));
+        ...(keepAutoAcrossRooms ? { keepAutoAcrossRooms: true as const } : {}),
+        ...(followCampaigns ? { followCampaigns: true as const } : {}) }, () => recheck(req, id));
     }
     if (continuous && !isVerifiedRoomCreator(firstSegment(req)) && fields(value, [...base, "evidenceMode"]) && value.evidenceMode === "spend-trend") {
       if (typeof value.expectedCampaignId !== "string" || !WEB_BUDGET_CAMPAIGN_ID.test(value.expectedCampaignId)
@@ -248,6 +251,18 @@ export function createCreatorWebBudgetRouter({ viewerIds, operatorIds, service, 
     }
     if (!safeAmount(value.durationMinutes)) badInput();
     return autoFor(req).arm(id, { ...input, durationMinutes: value.durationMinutes }, () => recheck(req, id));
+  }));
+  router.post(scopedPaths("/auto/follow"), onlyOperator, onlyJson, json, handle(async (req, id) => {
+    const value: unknown = req.body, continuous = continuousFor(req);
+    if (!fields(value, ["sessionId", "acknowledgedCampaignFollow"]) ||
+      typeof value.sessionId !== "string" || !WEB_BUDGET_OPERATION_ID.test(value.sessionId) ||
+      value.acknowledgedCampaignFollow !== true) badInput();
+    if (!continuous) throw new WebBudgetError("AUTO_BUDGET_NOT_CONFIGURED", 404, "ยังไม่ได้ตั้งค่า Auto สำหรับ Creator นี้");
+    if (firstSegment(req) === "nnshop5719" && await configuredExtra("nnshop5719")?.activeLegacy?.()) {
+      throw new WebBudgetError("AUTO_BUDGET_NOT_READY", 409, "ยังมีรอบ Auto เดิมที่ต้องตรวจสอบ");
+    }
+    if (!await recheck(req, id)) throw new WebBudgetError("BUDGET_OPERATOR_DENIED", 403, "บัญชีนี้ยังไม่ได้รับสิทธิ์สั่งงบ");
+    return continuous.enableCampaignFollow(id, value.sessionId, () => recheck(req, id));
   }));
   router.post(scopedPaths("/auto/stop"), onlyOperator, onlyJson, json, handle(async (req, id) => {
     const value: unknown = req.body;
@@ -288,8 +303,8 @@ export function createCreatorWebBudgetRouter({ viewerIds, operatorIds, service, 
     res.set("Allow", req.path === "/cap" ? "POST" : "GET, POST")
       .status(405).json({ error: { code: "BUDGET_METHOD_DENIED", message: "ไม่รองรับวิธีเรียกนี้" } });
   });
-  router.all(["/status", "/operations/:operationId", "/prepare", "/confirm", "/auto/status", "/auto/arm", "/auto/stop"].flatMap(scopedPaths), (req, res) => {
-    res.set("Allow", /\/(?:prepare|confirm|arm|stop)$/.test(req.path) ? "POST" : "GET")
+  router.all(["/status", "/operations/:operationId", "/prepare", "/confirm", "/auto/status", "/auto/arm", "/auto/stop", "/auto/follow"].flatMap(scopedPaths), (req, res) => {
+    res.set("Allow", /\/(?:prepare|confirm|arm|stop|follow)$/.test(req.path) ? "POST" : "GET")
       .status(405).json({ error: { code: "BUDGET_METHOD_DENIED", message: "ไม่รองรับวิธีเรียกนี้" } });
   });
   router.use((_req, res) => res.status(404).json({ error: { code: "BUDGET_ROUTE_NOT_FOUND", message: "ไม่พบหน้าคำสั่งนี้" } }));

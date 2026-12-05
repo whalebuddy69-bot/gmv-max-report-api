@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createCreatorContinuousAutoBudgetService } from "./creatorContinuousAutoBudget.service";
+import { CreatorReadError } from "./creatorRead.service";
 import type { CreatorContinuousAutoBudgetSession, createCreatorContinuousAutoBudgetStore } from "./creatorContinuousAutoBudget.store";
 import { configuredCreatorAutoBudgetMode, configuredCreatorScheduledAutoLive, LIVE_ROOM_SPEND_TREND, VERIFIED_ROOM_CREATOR_IDS,
   type ContinuousCreatorBudgetScope, type ContinuousEvidence } from "./creatorBudgetScope";
@@ -11,6 +12,7 @@ const CAMPAIGN = "1234567890123456";
 const ROOM = "2234567890123456";
 const OTHER_ROOM = "3234567890123456";
 const THIRD_ROOM = "4234567890123456";
+const NEXT_CAMPAIGN = "5234567890123456";
 const SETTINGS = "d".repeat(64);
 const NON_ROI_SETTINGS = "c".repeat(64);
 const ORIGINAL_BUDGET = 650_000;
@@ -20,7 +22,8 @@ const CONFIRM = { expectedCampaignId: CAMPAIGN, expectedLiveSessionId: ROOM, exp
   expectedPolicyRevision: CAP_REVISION, nativeAutoOff: true, noConcurrentChanges: true } as const;
 const ts = (ms: number) => new Date(ms).toISOString();
 
-function fixture(mode: "shadow" | "live" = "live", evidence: ContinuousEvidence = "verified-room", clientId: ContinuousCreatorBudgetScope = "punpan_020", scheduled = false, autoDetect = false) {
+function fixture(mode: "shadow" | "live" = "live", evidence: ContinuousEvidence = "verified-room", clientId: ContinuousCreatorBudgetScope = "punpan_020",
+  scheduled = false, autoDetect = false, campaignFollow = false) {
   let clock = Date.parse("2026-11-07T14:14:00.000Z");
   let session: CreatorContinuousAutoBudgetSession | null = null;
   let context: WebBudgetContext = {
@@ -87,6 +90,14 @@ function fixture(mode: "shadow" | "live" = "live", evidence: ContinuousEvidence 
       ? save({ liveSessionId: next.liveSessionId, lastBoundRoomStartedAt: next.lastBoundRoomStartedAt, baselineBudgetMinor: next.budgetMinor,
         baselineFingerprint: next.fingerprint, baselineSettingsFingerprint: next.settingsFingerprint,
         baselineNonRoiSettingsFingerprint: next.nonRoiSettingsFingerprint, policyRevision: next.policyRevision }) : null),
+    enableCampaignFollow: vi.fn(async prior => session?.sessionId === prior.sessionId && session.campaignId === prior.campaignId &&
+      session.status === "ACTIVE" && !session.operationId && session.keepAutoAcrossRooms ? save({ followCampaigns: true }) : null),
+    moveToCampaign: vi.fn(async (prior, next) => session?.sessionId === prior.sessionId && session.campaignId === prior.campaignId &&
+      session.status === "ACTIVE" && !session.operationId && session.followCampaigns ? save({ campaignId: next.campaignId,
+        previousCampaignId: prior.campaignId, campaignMovedAt: ts(clock), liveSessionId: null, lastBoundRoomStartedAt: undefined,
+        baselineBudgetMinor: next.budgetMinor, baselineFingerprint: next.fingerprint, baselineSettingsFingerprint: next.settingsFingerprint,
+        baselineNonRoiSettingsFingerprint: next.nonRoiSettingsFingerprint, policyRevision: next.policyRevision,
+        lastOutcome: null, lastVerifiedAt: null }) : null),
     reserve: vi.fn(async (prior, id) => session && session.sessionId === prior.sessionId && session.status === "ACTIVE" && !session.operationId
       ? save({ operationId: id, lastOutcome: null }) : null),
     isReserved: vi.fn(async (prior, id) => isPending(prior, id) && session?.status === "ACTIVE"),
@@ -106,7 +117,7 @@ function fixture(mode: "shadow" | "live" = "live", evidence: ContinuousEvidence 
     context = { ...context, budgetMinor: input.targetBudgetMinor, fingerprint };
     return { outcome: "APPLIED_VERIFIED", observedBudgetMinor: context.budgetMinor, observedFingerprint: fingerprint };
   });
-  const preArmContext = () => ({ campaignId: CAMPAIGN, observedAt: context.observedAt, reportingDate: context.reportingDate,
+  const preArmContext = () => ({ campaignId: context.campaignId, observedAt: context.observedAt, reportingDate: context.reportingDate,
     budgetMinor: context.budgetMinor, fingerprint: context.fingerprint, settingsFingerprint: context.settingsFingerprint,
     nonRoiSettingsFingerprint: context.nonRoiSettingsFingerprint, nativeAutoState: context.nativeAutoState,
     scheduleStartAt: "2026-11-07T14:16:00.000Z", scheduleEndAt: null });
@@ -118,15 +129,18 @@ function fixture(mode: "shadow" | "live" = "live", evidence: ContinuousEvidence 
       liveDeliveryState: context.liveDeliveryState, liveSessionId: context.liveSessionId, liveSessionStartedAt: context.liveSessionStartedAt,
       roomReportEmpty: context.roomReportEmpty })),
       readScheduledLiveContext: vi.fn(async () => context) } : {}),
+    ...(campaignFollow ? { isPreviousCampaignInactive: vi.fn(async (_old: string, _next: string) => true) } : {}),
     acquireLease: vi.fn(async operationId => ({ ...policy, locked: true, operationId, expiresAt: ts(clock + 60_000) })),
     finishLease: vi.fn(async (operationId, outcome) => { if (outcome === "APPLIED_VERIFIED") lineOutbox.add(operationId); }),
     cancelNotSent: vi.fn(async () => undefined),
     dispatch,
   };
   const discover = vi.fn<() => Promise<string | null>>(async () => CAMPAIGN);
+  const discoverFresh = vi.fn<() => Promise<string | null>>(() => discover());
   const observe = vi.fn(async (_tick: unknown) => {});
   const observeCheckHealth = vi.fn(async (_tick: unknown) => {});
   const legacyBusy = vi.fn(async () => false);
+  const recheckOwner = vi.fn(async (owner: number, authorizedAt: string) => owner === OWNER && authorizedAt === session?.authorizedAt);
   const now = () => new Date(clock);
   const deliverHandoff = async (id: string) => {
     const row = records.get(id)!;
@@ -136,15 +150,16 @@ function fixture(mode: "shadow" | "live" = "live", evidence: ContinuousEvidence 
     records.set(id,{...row,leaseHandoff:"ACKED"});
   };
   const writer = createCreatorWebBudgetService({ clientId, store: ledger, adapters, mode: () => "live", now,deliverHandoff });
-  const service = createCreatorContinuousAutoBudgetService({ clientId, mode: () => mode, discover, adapters, sessions, writer,
-    ledger, recheckOwner: async (owner, authorizedAt) => owner === OWNER && authorizedAt === session?.authorizedAt,
+  const service = createCreatorContinuousAutoBudgetService({ clientId, mode: () => mode, discover, ...(campaignFollow ? { discoverFresh } : {}), adapters, sessions, writer,
+    ledger, recheckOwner,
     legacyBusy, evidenceMode: () => evidence, ...(scheduled ? { scheduledLive: () => mode === "live" } : {}), observeTick: observe, observeCheckHealth, now });
-  return { service, sessions, discover, dispatch, ledger, adapters, legacyBusy, writes, lineOutbox, observe, observeCheckHealth, records,deliverHandoff, readContext: () => context,
+  return { service, sessions, discover, discoverFresh, dispatch, ledger, adapters, legacyBusy, recheckOwner, writes, lineOutbox, observe, observeCheckHealth, records,deliverHandoff, readContext: () => context,
     armWaiting: () => service.arm(OWNER, { ...CONFIRM, expectedLiveSessionId: null, evidenceMode: LIVE_ROOM_SPEND_TREND }, async () => true),
     armDetecting: (room: string | null, allowExhaustedRecovery?: true) => service.arm(OWNER, { ...CONFIRM, expectedLiveSessionId: room,
       evidenceMode: LIVE_ROOM_SPEND_TREND, autoDetectLive: true, ...(allowExhaustedRecovery ? { allowExhaustedRecovery } : {}) }, async () => true),
-    armPersistent: (room: string | null) => service.arm(OWNER, { ...CONFIRM, expectedLiveSessionId: room,
-      evidenceMode: LIVE_ROOM_SPEND_TREND, autoDetectLive: true, allowExhaustedRecovery: true, keepAutoAcrossRooms: true }, async () => true),
+    armPersistent: (room: string | null, followCampaigns?: true) => service.arm(OWNER, { ...CONFIRM, expectedLiveSessionId: room,
+      evidenceMode: LIVE_ROOM_SPEND_TREND, autoDetectLive: true, allowExhaustedRecovery: true, keepAutoAcrossRooms: true,
+      ...(followCampaigns ? { followCampaigns } : {}) }, async () => true),
     setPolicy: (changes: Partial<WebBudgetPolicy>) => { policy = { ...policy, ...changes }; },
     nextReservedSpend: (spend: number) => { nextReservedSpend = spend; },
     arm: () => service.arm(OWNER, evidence === "spend-trend" ? { expectedCampaignId: CAMPAIGN, expectedBudgetMinor: ORIGINAL_BUDGET,
@@ -156,6 +171,130 @@ function fixture(mode: "shadow" | "live" = "live", evidence: ContinuousEvidence 
     },
   };
 }
+
+describe("explicit Creator-level campaign follow", () => {
+  const liveStarted = "2026-11-07T14:12:00.000Z";
+  function make() {
+    const f = fixture("live", LIVE_ROOM_SPEND_TREND, "ashopbytheta", true, true, true);
+    f.refresh(0, { liveSessionStartedAt: liveStarted, roomSpendMinor: 100_000 });
+    return f;
+  }
+  function switchToCandidate(f: ReturnType<typeof make>, patch?: Partial<WebBudgetContext>) {
+    f.discover.mockResolvedValue(NEXT_CAMPAIGN);
+    f.refresh(60_000, { campaignId: NEXT_CAMPAIGN, ...patch });
+  }
+
+  it("offers Creator-level consent, keeps one session, and budgets only after a new room and two new samples", async () => {
+    const f = make();
+    expect(await f.service.status(true, OWNER, "detect-live")).toMatchObject({ canArm: true, preview: { followCampaigns: true } });
+    const armed = await f.armPersistent(ROOM, true);
+    f.refresh(60_000, { spendMinor: 530_000, aggregateSpendMinor: 532_000, roomSpendMinor: 110_000 });
+    await f.service.tick(); // one old-campaign sample is never reusable
+
+    switchToCandidate(f, { nativeAutoState: "UNKNOWN" }); // explicit Creator-wide Auto-off attestation only
+    expect(await f.service.status(true, OWNER, "detect-live")).toMatchObject({ canArm: false, canStop: true,
+      continuousSession: { followCampaigns: true, campaignId: CAMPAIGN },
+      campaignChange: { previousCampaignId: CAMPAIGN, currentCampaignId: NEXT_CAMPAIGN },
+      blockers: ["CAMPAIGN_CHANGED", "CAMPAIGN_FOLLOW_WAITING"] });
+    await f.service.tick();
+    expect(f.adapters.isPreviousCampaignInactive).toHaveBeenCalledWith(CAMPAIGN, NEXT_CAMPAIGN);
+    expect(f.discoverFresh).toHaveBeenCalledTimes(1);
+    expect(f.sessions.moveToCampaign).toHaveBeenCalledTimes(1);
+    expect(f.sessions.arm).toHaveBeenCalledTimes(1);
+    expect(f.sessions.stop).not.toHaveBeenCalled();
+    expect(f.dispatch).not.toHaveBeenCalled();
+    expect(f.adapters.acquireLease).not.toHaveBeenCalled();
+    expect(await f.sessions.getLatest()).toMatchObject({ sessionId: armed.sessionId, authorizedAt: armed.startedAt,
+      campaignId: NEXT_CAMPAIGN, previousCampaignId: CAMPAIGN, followCampaigns: true, liveSessionId: null });
+    expect(await f.service.status(true, OWNER, "summary")).toMatchObject({ overviewState: "on",
+      continuousSession: { previousCampaignId: CAMPAIGN, campaignMovedAt: expect.any(String), campaignId: NEXT_CAMPAIGN } });
+
+    f.refresh(60_000, { spendMinor: 540_000, aggregateSpendMinor: 542_000, roomSpendMinor: 120_000 });
+    await f.service.tick(); // binds newly verified room, no spend pulse
+    expect(f.dispatch).not.toHaveBeenCalled();
+    f.refresh(60_000, { spendMinor: 550_000, aggregateSpendMinor: 552_000, roomSpendMinor: 130_000 });
+    await f.service.tick();
+    expect(f.dispatch).not.toHaveBeenCalled(); // first sample
+    f.refresh(60_000, { spendMinor: 560_000, aggregateSpendMinor: 562_000, roomSpendMinor: 140_000 });
+    await f.service.tick();
+    expect(f.dispatch).toHaveBeenCalledTimes(1);
+    expect(f.dispatch).toHaveBeenCalledWith(expect.objectContaining({ campaignId: NEXT_CAMPAIGN, targetBudgetMinor: 780_000 }));
+  });
+
+  it("does not extend old consent until the existing authenticated owner enables follow without stopping or re-arming", async () => {
+    const f = make(), armed = await f.armPersistent(ROOM);
+    switchToCandidate(f);
+    await f.service.tick();
+    expect(f.sessions.moveToCampaign).not.toHaveBeenCalled();
+    expect(await f.service.status(true, OWNER, "detect-live")).toMatchObject({ canEnableCampaignFollow: true,
+      blockers: ["CAMPAIGN_CHANGED"] });
+    await expect(f.service.enableCampaignFollow(OWNER + 1, armed.sessionId, async () => true)).rejects.toMatchObject({ code: "AUTO_BUDGET_NOT_READY" });
+    await expect(f.service.enableCampaignFollow(OWNER, armed.sessionId, async () => false)).rejects.toMatchObject({ code: "AUTO_BUDGET_NOT_READY" });
+    expect(f.sessions.enableCampaignFollow).not.toHaveBeenCalled();
+    await expect(f.service.enableCampaignFollow(OWNER, armed.sessionId, async () => true)).resolves.toEqual({ following: true });
+    expect(await f.sessions.getLatest()).toMatchObject({ status: "ACTIVE", campaignId: CAMPAIGN, followCampaigns: true });
+    await f.service.tick();
+    expect(await f.sessions.getLatest()).toMatchObject({ status: "ACTIVE", campaignId: NEXT_CAMPAIGN, previousCampaignId: CAMPAIGN });
+    expect(f.sessions.stop).not.toHaveBeenCalled();
+    expect(f.dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each(["old-still-active", "native-auto-on", "policy-locked", "fenced", "line-not-ready", "cap-too-low", "recovery-pin",
+    "invalid-candidate", "known-ambiguous", "changed-selection"] as const)("holds an enabled intent safely for %s", async kind => {
+    const f = make();
+    await f.armPersistent(ROOM, true);
+    switchToCandidate(f);
+    if (kind === "old-still-active") vi.mocked(f.adapters.isPreviousCampaignInactive!).mockResolvedValueOnce(false);
+    if (kind === "native-auto-on") f.refresh(0, { nativeAutoState: "ENABLED" });
+    if (kind === "policy-locked") f.setPolicy({ locked: true });
+    if (kind === "fenced") vi.mocked(f.ledger.hasFence).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    if (kind === "line-not-ready") f.setPolicy({ autoLineReady: false });
+    if (kind === "cap-too-low") f.setPolicy({ clientDailyCapMinor: 700_000 });
+    if (kind === "recovery-pin") f.setPolicy({ writeCampaignId: CAMPAIGN, recoveryId: "11111111-1111-4111-8111-111111111111" });
+    if (kind === "invalid-candidate") f.refresh(0, { campaignId: CAMPAIGN });
+    if (kind === "known-ambiguous") f.discover.mockRejectedValue(new CreatorReadError("MULTIPLE_ENABLED_CAMPAIGNS_REVIEW_REQUIRED"));
+    if (kind === "changed-selection") f.discoverFresh.mockResolvedValueOnce(CAMPAIGN);
+    await f.service.tick();
+    expect(await f.sessions.getLatest()).toMatchObject({ status: "ACTIVE", campaignId: CAMPAIGN, followCampaigns: true });
+    if (kind === "known-ambiguous") {
+      expect(await f.service.status(true, OWNER, "detect-live")).toMatchObject({ blockers: ["CAMPAIGN_FOLLOW_AMBIGUOUS"] });
+      expect(f.observeCheckHealth).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: "NORMAL_HOLD" }));
+    }
+    expect(f.sessions.moveToCampaign).not.toHaveBeenCalled();
+    expect(f.sessions.stop).not.toHaveBeenCalled();
+    expect(f.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("retains the old pending operation and never transfers an uncertain writer", async () => {
+    const f = make();
+    await f.armPersistent(ROOM, true);
+    const old = (await f.sessions.getLatest())!;
+    await f.sessions.reserve(old, "11111111-1111-4111-8111-111111111111", 780_000);
+    switchToCandidate(f);
+    await f.service.tick(); // existing reconcile marks the missing receipt unknown
+    expect(await f.sessions.getLatest()).toMatchObject({ status: "BLOCKED", campaignId: CAMPAIGN, lastOutcome: "OUTCOME_UNKNOWN" });
+    expect(f.adapters.isPreviousCampaignInactive).not.toHaveBeenCalled();
+    expect(f.sessions.moveToCampaign).not.toHaveBeenCalled();
+    expect(f.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("respects Stop and a revoked operator during the handover", async () => {
+    for (const stop of [true, false]) {
+      const f = make(), armed = await f.armPersistent(ROOM, true);
+      switchToCandidate(f);
+      vi.mocked(f.adapters.isPreviousCampaignInactive!).mockImplementationOnce(async () => {
+        if (stop) await f.service.stop(OWNER, armed.sessionId);
+        else f.recheckOwner.mockResolvedValue(false);
+        return true;
+      });
+      await f.service.tick();
+      expect(await f.sessions.getLatest()).toMatchObject({ status: "STOPPED", campaignId: CAMPAIGN,
+        stopReason: stop ? "OPERATOR_STOPPED" : "AUTHORITY_REVOKED" });
+      if (!stop) expect(f.sessions.moveToCampaign).not.toHaveBeenCalled();
+      expect(f.dispatch).not.toHaveBeenCalled();
+    }
+  });
+});
 
 describe("read-only cap freshness during continuous context reads", () => {
   const policyDelayMs = 21_000;

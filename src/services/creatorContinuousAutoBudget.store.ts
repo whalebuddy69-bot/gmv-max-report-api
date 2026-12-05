@@ -5,6 +5,8 @@ import type { CreatorWebBudgetDatabase } from "./creatorWebBudget.store";
 import { allowsScheduledCreatorAuto, isContinuousCreatorBudgetScope, isVerifiedRoomCreator, LIVE_ROOM_SPEND_TREND, supportsContinuousEvidence,
   type ContinuousCreatorBudgetScope, type ContinuousEvidence } from "./creatorBudgetScope";
 import { roundedCreatorAutoTarget } from "./creatorAutoBudgetMoney";
+import { CREATOR_BUDGET_HANDOFF_TABLE } from "./creatorBudgetHandoff.store";
+import { PPAN_CAMPAIGN_BUDGET_LOCK_SQL, PPAN_CAMPAIGN_OPERATIONS, PPAN_CAMPAIGN_ACTION_FENCE_SQL } from "./creatorCampaignActions.store";
 import { isCreatorBudgetRecoveryClient, creatorBudgetRecoveryCandidateAllowedSql,
   creatorBudgetRecoveryQuarantinedSessionSql, creatorBudgetRecoveryQuarantinedWriterSql,
   ensureCreatorBudgetRecoverySessionSchema } from "./creatorBudgetRecovery.store";
@@ -31,6 +33,7 @@ export interface CreatorContinuousAutoBudgetArmInput {
   autoDetectLive?: true;
   allowExhaustedRecovery?: true;
   keepAutoAcrossRooms?: true;
+  followCampaigns?: true;
   lastBoundRoomStartedAt?: string;
   baselineSettingsFingerprint?: string;
   baselineNonRoiSettingsFingerprint?: string;
@@ -43,6 +46,17 @@ export interface CreatorContinuousAutoBudgetSession extends CreatorContinuousAut
   lastOutcome: "APPLIED_VERIFIED" | "NOT_SENT" | "OUTCOME_UNKNOWN" | null;
   lastVerifiedAt: string | null;
   stopReason: CreatorContinuousAutoBudgetStopReason | null;
+  previousCampaignId?: string;
+  campaignMovedAt?: string;
+}
+
+export interface CreatorContinuousAutoBudgetCampaignMove {
+  campaignId: string;
+  budgetMinor: number;
+  fingerprint: string;
+  settingsFingerprint: string;
+  nonRoiSettingsFingerprint: string;
+  policyRevision: number;
 }
 
 export const CREATOR_CONTINUOUS_AUTO_BUDGET_SCHEMA_SQL = `
@@ -494,6 +508,63 @@ BEGIN
 END
 $creator_continuous_target_rounding$;`;
 
+// Future-campaign authority is separate from the old authorization for new
+// rooms. The default is false for all existing and historical sessions. This
+// is additive, so older binaries can still read and reconcile exact attempts.
+const CREATOR_CONTINUOUS_FOLLOW_CAMPAIGNS_SCHEMA_SQL = `
+DO $creator_continuous_follow_campaigns$
+DECLARE
+  sessions constant regclass := 'creator_continuous_auto_budget_sessions'::regclass;
+  fields integer;
+  valid_fields integer;
+  current_follow text;
+  current_move text;
+  guards integer;
+  expected_move constant text := '(((previous_campaign_id IS NULL) AND (campaign_moved_at IS NULL)) OR (follow_campaigns AND (previous_campaign_id IS NOT NULL) AND (previous_campaign_id ~ ''^[1-9][0-9]{5,30}$''::text) AND (previous_campaign_id <> campaign_id) AND (campaign_moved_at IS NOT NULL) AND isfinite(campaign_moved_at) AND (campaign_moved_at >= authorized_at)))';
+BEGIN
+  FOR pass IN 1..2 LOOP
+    SELECT count(*), count(*) FILTER (WHERE
+      (a.attname='follow_campaigns' AND a.atttypid='boolean'::regtype AND a.attnotnull AND pg_get_expr(d.adbin,d.adrelid)='false') OR
+      (a.attname='previous_campaign_id' AND a.atttypid='text'::regtype AND NOT a.attnotnull AND d.adbin IS NULL) OR
+      (a.attname='campaign_moved_at' AND a.atttypid='timestamptz'::regtype AND NOT a.attnotnull AND d.adbin IS NULL))
+      INTO fields,valid_fields FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+      WHERE a.attrelid=sessions AND a.attname IN ('follow_campaigns','previous_campaign_id','campaign_moved_at') AND NOT a.attisdropped;
+    SELECT count(*) INTO guards FROM pg_constraint WHERE conrelid=sessions
+      AND conname IN ('creator_continuous_session_follow_campaigns_v10','creator_continuous_session_campaign_move_v10');
+    SELECT pg_get_expr(conbin,conrelid) INTO current_follow FROM pg_constraint WHERE conrelid=sessions
+      AND conname='creator_continuous_session_follow_campaigns_v10' AND convalidated AND contype='c';
+    SELECT pg_get_expr(conbin,conrelid) INTO current_move FROM pg_constraint WHERE conrelid=sessions
+      AND conname='creator_continuous_session_campaign_move_v10' AND convalidated AND contype='c';
+    IF fields=3 AND valid_fields=3 AND guards=2 AND current_follow='((NOT follow_campaigns) OR (keep_auto_across_rooms AND auto_detect_live))'
+      AND current_move=expected_move THEN RETURN; END IF;
+    IF pass=1 THEN LOCK TABLE creator_continuous_auto_budget_sessions IN ACCESS EXCLUSIVE MODE; END IF;
+  END LOOP;
+  IF fields<>0 OR guards<>0 THEN RAISE EXCEPTION 'Unrecognized Creator campaign-follow authority'; END IF;
+  ALTER TABLE creator_continuous_auto_budget_sessions
+    ADD COLUMN follow_campaigns boolean NOT NULL DEFAULT false,
+    ADD COLUMN previous_campaign_id text,
+    ADD COLUMN campaign_moved_at timestamptz,
+    ADD CONSTRAINT creator_continuous_session_follow_campaigns_v10 CHECK (
+      NOT follow_campaigns OR (keep_auto_across_rooms AND auto_detect_live)
+    ),
+    ADD CONSTRAINT creator_continuous_session_campaign_move_v10 CHECK (
+      (previous_campaign_id IS NULL AND campaign_moved_at IS NULL) OR
+      (follow_campaigns AND previous_campaign_id IS NOT NULL AND previous_campaign_id ~ '^[1-9][0-9]{5,30}$'
+        AND previous_campaign_id<>campaign_id AND campaign_moved_at IS NOT NULL AND isfinite(campaign_moved_at)
+        AND campaign_moved_at>=authorized_at)
+    );
+END
+$creator_continuous_follow_campaigns$;
+CREATE TABLE IF NOT EXISTS creator_continuous_auto_budget_campaign_moves (
+  session_id uuid NOT NULL REFERENCES creator_continuous_auto_budget_sessions(session_id),
+  client_id text NOT NULL CHECK (client_id='punpan_020'),
+  previous_campaign_id text NOT NULL CHECK (previous_campaign_id ~ '^[1-9][0-9]{5,30}$'),
+  campaign_id text NOT NULL CHECK (campaign_id ~ '^[1-9][0-9]{5,30}$' AND campaign_id<>previous_campaign_id),
+  moved_at timestamptz NOT NULL CHECK (isfinite(moved_at)),
+  PRIMARY KEY (session_id,campaign_id),
+  UNIQUE (session_id,previous_campaign_id)
+);`;
+
 type Runner = ReturnType<CreatorWebBudgetDatabase["createQueryRunner"]>;
 function rows(value: unknown): Record<string, unknown>[] {
   if (!Array.isArray(value)) throw new Error("CREATOR_CONTINUOUS_AUTO_STORE_SHAPE");
@@ -519,6 +590,7 @@ function validArm(value: CreatorContinuousAutoBudgetArmInput | null | undefined,
     positive(value.baselineBudgetMinor, WEB_BUDGET_MAX_MINOR) && identifier(value.baselineFingerprint, FINGERPRINT) &&
     (value.autoDetectLive === undefined || (value.autoDetectLive === true && value.evidenceMode === LIVE_ROOM_SPEND_TREND && allowsScheduledCreatorAuto(clientId))) &&
     (value.allowExhaustedRecovery === undefined || (value.allowExhaustedRecovery === true && value.autoDetectLive === true)) &&
+    (value.followCampaigns === undefined || (value.followCampaigns === true && value.keepAutoAcrossRooms === true && value.autoDetectLive === true)) &&
     (value.keepAutoAcrossRooms === undefined ? value.lastBoundRoomStartedAt === undefined && value.baselineSettingsFingerprint === undefined &&
       value.baselineNonRoiSettingsFingerprint === undefined :
       value.keepAutoAcrossRooms === true && value.autoDetectLive === true && identifier(value.baselineSettingsFingerprint, FINGERPRINT) &&
@@ -536,7 +608,10 @@ function validAuthorizedAt(value: string): boolean {
 }
 function validScopedSession(value: CreatorContinuousAutoBudgetSession, clientId: CreatorContinuousAutoBudgetClient): boolean {
   return validArm(value, clientId) && value.clientId === clientId && supportsContinuousEvidence(clientId, value.evidenceMode ?? "verified-room") &&
-    validAuthorizedAt(value.authorizedAt) && (!awaitingLive(value) || (value.status !== "BLOCKED" && value.operationId === null &&
+    validAuthorizedAt(value.authorizedAt) && (value.previousCampaignId === undefined && value.campaignMovedAt === undefined ||
+      value.followCampaigns === true && identifier(value.previousCampaignId, WEB_BUDGET_CAMPAIGN_ID) && value.previousCampaignId !== value.campaignId &&
+      typeof value.campaignMovedAt === "string" && validAuthorizedAt(value.campaignMovedAt) && value.campaignMovedAt >= value.authorizedAt) &&
+    (!awaitingLive(value) || (value.status !== "BLOCKED" && value.operationId === null &&
       (value.keepAutoAcrossRooms === true || (value.lastOutcome === null && value.lastVerifiedAt === null))));
 }
 function validTarget(baseline: number, target: number, rounding: "floor-satang" | "ceil-baht"): boolean {
@@ -558,6 +633,9 @@ function map(row: Record<string, unknown>, clientId: CreatorContinuousAutoBudget
     ...(row.auto_detect_live === true ? { autoDetectLive: true as const } : {}),
     ...(row.allow_exhausted_recovery === true ? { allowExhaustedRecovery: true as const } : {}),
     ...(row.keep_auto_across_rooms === true ? { keepAutoAcrossRooms: true as const } : {}),
+    ...(row.follow_campaigns === true ? { followCampaigns: true as const } : {}),
+    ...(row.previous_campaign_id === null ? {} : { previousCampaignId: row.previous_campaign_id }),
+    ...(row.campaign_moved_at === null ? {} : { campaignMovedAt: timestamp(row.campaign_moved_at) }),
     ...(row.last_bound_room_started_at === null ? {} : { lastBoundRoomStartedAt: timestamp(row.last_bound_room_started_at) }),
     ...(row.baseline_settings_fingerprint === null ? {} : { baselineSettingsFingerprint: row.baseline_settings_fingerprint }),
     ...(row.baseline_non_roi_settings_fingerprint === null ? {} : { baselineNonRoiSettingsFingerprint: row.baseline_non_roi_settings_fingerprint }),
@@ -565,7 +643,7 @@ function map(row: Record<string, unknown>, clientId: CreatorContinuousAutoBudget
     baselineFingerprint: row.baseline_fingerprint, nativeAutoOffAttested: row.native_auto_off_attested,
     noConcurrentChangesAttested: row.no_concurrent_changes_attested, authorizedAt, status, operationId, lastOutcome, lastVerifiedAt, stopReason };
   if (row.evidence_mode === undefined || typeof row.auto_detect_live !== "boolean" || typeof row.allow_exhausted_recovery !== "boolean" ||
-    typeof row.keep_auto_across_rooms !== "boolean" ||
+    typeof row.keep_auto_across_rooms !== "boolean" || typeof row.follow_campaigns !== "boolean" ||
     (row.baseline_non_roi_settings_fingerprint !== null && !identifier(row.baseline_non_roi_settings_fingerprint, FINGERPRINT)) ||
     !validScopedSession(value as CreatorContinuousAutoBudgetSession, clientId) ||
     (status !== "ACTIVE" && status !== "BLOCKED" && status !== "STOPPED") ||
@@ -583,6 +661,7 @@ function oneScoped(result: unknown, clientId: CreatorContinuousAutoBudgetClient)
   return values.length ? map(values[0], clientId) : null;
 }
 const SESSION = "creator_continuous_auto_budget_sessions";
+const CAMPAIGN_MOVES = "creator_continuous_auto_budget_campaign_moves";
 const EXACT_BASE = `s.client_id='punpan_020' AND s.session_id=$1::uuid AND s.owner_id=$2 AND s.campaign_id=$3
   AND s.policy_revision=$4 AND s.baseline_budget_minor=$5 AND s.baseline_fingerprint=$6
   AND s.authorized_at=$7::timestamptz`;
@@ -593,6 +672,19 @@ function args(session: CreatorContinuousAutoBudgetSession) {
   return [session.sessionId, session.ownerId, session.campaignId, session.policyRevision, session.baselineBudgetMinor,
     session.baselineFingerprint, session.authorizedAt, session.liveSessionId];
 }
+const EXACT_FOLLOW = `${EXACT_BASE} AND s.live_session_id IS NOT DISTINCT FROM $8::text
+  AND s.baseline_settings_fingerprint=$9 AND s.baseline_non_roi_settings_fingerprint IS NOT DISTINCT FROM $10::text
+  AND s.previous_campaign_id IS NOT DISTINCT FROM $11::text AND s.campaign_moved_at IS NOT DISTINCT FROM $12::timestamptz
+  AND s.last_bound_room_started_at IS NOT DISTINCT FROM $13::timestamptz
+  AND s.last_outcome IS NOT DISTINCT FROM $14::text AND s.last_verified_at IS NOT DISTINCT FROM $15::timestamptz
+  AND s.allow_exhausted_recovery=$16::boolean AND s.keep_auto_across_rooms AND s.auto_detect_live
+  AND s.evidence_mode='${LIVE_ROOM_SPEND_TREND}' AND s.native_auto_off_attested AND s.no_concurrent_changes_attested
+  AND s.status='ACTIVE' AND s.operation_id IS NULL AND s.last_outcome IS DISTINCT FROM 'OUTCOME_UNKNOWN'`;
+function followArgs(session: CreatorContinuousAutoBudgetSession) {
+  return [...args(session), session.baselineSettingsFingerprint, session.baselineNonRoiSettingsFingerprint ?? null,
+    session.previousCampaignId ?? null, session.campaignMovedAt ?? null, session.lastBoundRoomStartedAt ?? null,
+    session.lastOutcome, session.lastVerifiedAt, session.allowExhaustedRecovery === true];
+}
 // These are assertions on the existing provider-write ledger, not a second write path.
 const EXACT_WEB_OP = `w.client_id='punpan_020' AND w.operation_id=$9::uuid AND w.owner_id=$2 AND w.campaign_id=$3
   AND w.policy_revision=$4 AND w.current_budget_minor=$5 AND w.fingerprint=$6 AND w.mode='live' AND w.source='auto'`;
@@ -602,7 +694,7 @@ const EXACT_RETRY_ATTEMPT = `a.operation_id=s.operation_id AND a.session_id=s.se
   AND a.target_budget_minor=w.target_budget_minor AND NOT a.retry_released`;
 
 /**
- * Open-ended, owner-armed authority for one exact Creator campaign, never a provider writer.
+ * Open-ended, owner-armed authority for one exact Creator campaign at a time, never a provider writer.
  * Each operation still needs the existing short writer lease, fresh provider evidence,
  * owner revalidation, and provider readback. An unresolved send cannot be reset by Stop.
  */
@@ -643,6 +735,26 @@ export function createCreatorContinuousAutoBudgetStore(database: CreatorWebBudge
       throw new Error("CREATOR_CONTINUOUS_AUTO_STORE_UNAVAILABLE");
     } finally { try { await runner.release(); } catch { /* No driver details in status. */ } }
   }
+  async function lockFollowWriter(runner: Pick<Runner, "query">) {
+    // Compete with budget writer row DML while checking the exact fences. In
+    // Ppan also serialize with its separate campaign-action authority.
+    if (clientId === CLIENT) {
+      await runner.query(PPAN_CAMPAIGN_BUDGET_LOCK_SQL);
+      const result = rows(await runner.query("SELECT to_regclass($1) IS NOT NULL AS present", [PPAN_CAMPAIGN_OPERATIONS]));
+      if (result.length !== 1 || typeof result[0].present !== "boolean") throw new Error("CREATOR_CONTINUOUS_AUTO_ACTION_FENCE");
+      if (result[0].present && rows(await runner.query(PPAN_CAMPAIGN_ACTION_FENCE_SQL)).length) return false;
+    }
+    await runner.query("LOCK TABLE creator_web_budget_operations IN SHARE MODE");
+    return true;
+  }
+  const followWriterAllows = (candidate: "$3::text" | "$17::text") => `
+    ${recoveryClient ? `AND ${creatorBudgetRecoveryCandidateAllowedSql(candidate, recoveryClient)}` : ""}
+    AND NOT EXISTS (SELECT 1 FROM creator_web_budget_operations w WHERE w.client_id=s.client_id
+      AND ((w.status = 'OUTCOME_UNKNOWN'
+        ${recoveryClient ? `AND NOT ${creatorBudgetRecoveryQuarantinedWriterSql("w", candidate, recoveryClient)}` : ""})
+        OR (w.status='PROCESSING' AND (w.mode='live' OR w.expires_at > clock_timestamp()))
+        OR (w.status='PREPARED' AND w.mode='live' AND w.expires_at > clock_timestamp())))
+    AND NOT EXISTS (SELECT 1 FROM ${CREATOR_BUDGET_HANDOFF_TABLE} h WHERE h.client_id=s.client_id AND h.phase IN ('INTENT','PENDING'))`;
   return {
     async ensureSchema() { await run(async runner => {
       await runner.query(CREATOR_CONTINUOUS_AUTO_BUDGET_SCHEMA_SQL);
@@ -656,6 +768,7 @@ export function createCreatorContinuousAutoBudgetStore(database: CreatorWebBudge
       await runner.query(CREATOR_CONTINUOUS_KEEP_ROOMS_SCHEMA_SQL);
       await runner.query(CREATOR_CONTINUOUS_NON_ROI_SETTINGS_SCHEMA_SQL);
       await runner.query(CREATOR_CONTINUOUS_TARGET_ROUNDING_SCHEMA_SQL);
+      await runner.query(CREATOR_CONTINUOUS_FOLLOW_CAMPAIGNS_SCHEMA_SQL);
       if (recoveryClient) await ensureCreatorBudgetRecoverySessionSchema(runner, recoveryClient);
     }); },
     async getActive() {
@@ -675,8 +788,8 @@ export function createCreatorContinuousAutoBudgetStore(database: CreatorWebBudge
       return run(async runner => one(await runner.query(`INSERT INTO ${SESSION}
         (session_id,client_id,owner_id,campaign_id,policy_revision,baseline_budget_minor,baseline_fingerprint,live_session_id,
          authorized_at,native_auto_off_attested,no_concurrent_changes_attested,evidence_mode,auto_detect_live,allow_exhausted_recovery,
-         keep_auto_across_rooms,last_bound_room_started_at,baseline_settings_fingerprint,baseline_non_roi_settings_fingerprint)
-        SELECT $1::uuid,'punpan_020',$2,$3,$4,$5,$6,$7,date_trunc('milliseconds',clock_timestamp()),$8,$9,$10,$11,$12,$13,$14::timestamptz,$15,$16
+         keep_auto_across_rooms,last_bound_room_started_at,baseline_settings_fingerprint,baseline_non_roi_settings_fingerprint,follow_campaigns)
+        SELECT $1::uuid,'punpan_020',$2,$3,$4,$5,$6,$7,date_trunc('milliseconds',clock_timestamp()),$8,$9,$10,$11,$12,$13,$14::timestamptz,$15,$16,$17
         WHERE NOT EXISTS (SELECT 1 FROM creator_continuous_auto_budget_attempts
           WHERE client_id='punpan_020' AND campaign_id=$3 AND baseline_fingerprint=$6 AND (NOT retry_released OR ($10<>'spend-trend' AND NOT $13::boolean)))
         ${recoveryClient ? `AND ${creatorBudgetRecoveryCandidateAllowedSql("$3::text", recoveryClient)}` : ""}
@@ -685,7 +798,49 @@ export function createCreatorContinuousAutoBudgetStore(database: CreatorWebBudge
         input.baselineFingerprint, input.liveSessionId, input.nativeAutoOffAttested, input.noConcurrentChangesAttested,
         input.evidenceMode ?? "verified-room", input.autoDetectLive === true, input.allowExhaustedRecovery === true,
         input.keepAutoAcrossRooms === true, input.lastBoundRoomStartedAt ?? null, input.baselineSettingsFingerprint ?? null,
-        input.baselineNonRoiSettingsFingerprint ?? null])));
+        input.baselineNonRoiSettingsFingerprint ?? null, input.followCampaigns === true])));
+    },
+    async enableCampaignFollow(session: CreatorContinuousAutoBudgetSession) {
+      if (!validSession(session) || !session.keepAutoAcrossRooms || session.followCampaigns ||
+        session.status !== "ACTIVE" || session.operationId !== null || session.lastOutcome === "OUTCOME_UNKNOWN") return null;
+      return run(async runner => {
+        if (!await lockFollowWriter(runner)) return null;
+        return one(await runner.query(`UPDATE ${SESSION} s SET follow_campaigns=true,updated_at=clock_timestamp()
+          WHERE ${EXACT_FOLLOW} AND NOT s.follow_campaigns ${followWriterAllows("$3::text")}
+          RETURNING s.*`, followArgs(session)));
+      });
+    },
+    async moveToCampaign(session: CreatorContinuousAutoBudgetSession, next: CreatorContinuousAutoBudgetCampaignMove) {
+      if (!validSession(session) || !session.followCampaigns || session.status !== "ACTIVE" || session.operationId !== null ||
+        session.lastOutcome === "OUTCOME_UNKNOWN" || !identifier(next.campaignId, WEB_BUDGET_CAMPAIGN_ID) ||
+        next.campaignId === session.campaignId || next.campaignId === session.previousCampaignId ||
+        !positive(next.budgetMinor, WEB_BUDGET_MAX_MINOR) || !positive(next.policyRevision) || next.policyRevision < session.policyRevision ||
+        !identifier(next.fingerprint, FINGERPRINT) || next.fingerprint === session.baselineFingerprint ||
+        !identifier(next.settingsFingerprint, FINGERPRINT) || !identifier(next.nonRoiSettingsFingerprint, FINGERPRINT)) return null;
+      return run(async runner => {
+        if (!await lockFollowWriter(runner)) return null;
+        // Keep the original operator/session and its attempt audit. Start
+        // detached: a new room and new spend proof must be established later.
+        const moved = one(await runner.query(`UPDATE ${SESSION} s
+          SET campaign_id=$17,baseline_budget_minor=$18,baseline_fingerprint=$19,baseline_settings_fingerprint=$20,
+            baseline_non_roi_settings_fingerprint=$21,policy_revision=$22::bigint,previous_campaign_id=$3,
+            campaign_moved_at=date_trunc('milliseconds',clock_timestamp()),live_session_id=NULL,last_bound_room_started_at=NULL,
+            last_verified_at=NULL,last_outcome=NULL,updated_at=clock_timestamp()
+          WHERE ${EXACT_FOLLOW} AND s.follow_campaigns AND $22::bigint>=s.policy_revision
+            ${followWriterAllows("$17::text")}
+            AND NOT EXISTS(SELECT 1 FROM ${CAMPAIGN_MOVES} m WHERE m.session_id=s.session_id AND m.client_id=s.client_id
+              AND (m.campaign_id=$17 OR m.previous_campaign_id=$17))
+            AND NOT EXISTS(SELECT 1 FROM creator_continuous_auto_budget_attempts a WHERE a.client_id=s.client_id
+              AND a.campaign_id=$17 AND a.baseline_fingerprint=$19 AND NOT a.retry_released)
+          RETURNING s.*`, [...followArgs(session), next.campaignId, next.budgetMinor, next.fingerprint, next.settingsFingerprint,
+          next.nonRoiSettingsFingerprint, next.policyRevision]));
+        if (!moved) return null;
+        const audit = rows(await runner.query(`INSERT INTO ${CAMPAIGN_MOVES}
+          (session_id,client_id,previous_campaign_id,campaign_id,moved_at) VALUES ($1::uuid,'punpan_020',$2,$3,$4::timestamptz)
+          RETURNING campaign_id`, [moved.sessionId, session.campaignId, moved.campaignId, moved.campaignMovedAt]));
+        if (audit.length !== 1 || audit[0].campaign_id !== moved.campaignId) throw new Error("CREATOR_CONTINUOUS_AUTO_CAMPAIGN_MOVE_MISMATCH");
+        return moved;
+      });
     },
     async bindLiveSession(session: CreatorContinuousAutoBudgetSession, liveSessionId: string) {
       if (!allowsScheduledCreatorAuto(clientId) || !validSession(session) || !awaitingLive(session) || session.status !== "ACTIVE" || session.keepAutoAcrossRooms ||

@@ -43,6 +43,13 @@ function trendArm(overrides: Partial<CreatorContinuousAutoBudgetArmInput> = {}) 
   return arm({ evidenceMode: "spend-trend", liveSessionId: null, nativeAutoOffAttested: false,
     noConcurrentChangesAttested: false, ...overrides });
 }
+function followArm(overrides: Partial<CreatorContinuousAutoBudgetArmInput> = {}) {
+  return arm({ evidenceMode: LIVE_ROOM_SPEND_TREND, autoDetectLive: true, keepAutoAcrossRooms: true,
+    followCampaigns: true, lastBoundRoomStartedAt: FIRST_ROOM_AT, baselineSettingsFingerprint: SETTINGS,
+    baselineNonRoiSettingsFingerprint: NON_ROI_SETTINGS, baselineBudgetMinor: 250_000, ...overrides });
+}
+const SUCCESSOR = { campaignId: "12000000000009", budgetMinor: 300_000, fingerprint: NEXT,
+  settingsFingerprint: ROI_CHANGED_SETTINGS, nonRoiSettingsFingerprint: "1".repeat(64), policyRevision: 3 };
 function operation(session: CreatorContinuousAutoBudgetSession, target = Number(BigInt(session.baselineBudgetMinor) * 6n / 5n),
   overrides: Partial<WebBudgetProposal> = {}): WebBudgetProposal {
   const now = Date.now();
@@ -54,6 +61,77 @@ function operation(session: CreatorContinuousAutoBudgetSession, target = Number(
 }
 
 describe("Ppan continuous Auto session", () => {
+  it("keeps older authority campaign-only until the exact owner row opts in, with no stop or re-arm", async () => {
+    const h = setup();
+    await h.web.ensureSchema(); await h.sessions.ensureSchema(); await h.sessions.ensureSchema();
+    expect(await h.sessions.arm(arm({ followCampaigns: true }))).toBeNull();
+    const legacy = (await h.sessions.arm(followArm({ followCampaigns: undefined })))!;
+    await expect(h.db.query(`UPDATE creator_continuous_auto_budget_sessions
+      SET previous_campaign_id=$2,campaign_moved_at=clock_timestamp() WHERE session_id=$1`, [legacy.sessionId, SUCCESSOR.campaignId]))
+      .rejects.toMatchObject({ code: "23514" });
+    expect(await h.sessions.moveToCampaign(legacy, SUCCESSOR)).toBeNull();
+    expect(await h.sessions.moveToCampaign({ ...legacy, followCampaigns: true }, SUCCESSOR)).toBeNull();
+    expect(await h.sessions.enableCampaignFollow({ ...legacy, ownerId: legacy.ownerId + 1 })).toBeNull();
+    expect(await h.sessions.enableCampaignFollow({ ...legacy, policyRevision: legacy.policyRevision + 1 })).toBeNull();
+    expect(await h.sessions.enableCampaignFollow(legacy)).toEqual({ ...legacy, followCampaigns: true });
+    expect(await h.sessions.enableCampaignFollow(legacy)).toBeNull();
+    const current = (await h.sessions.getActive())!;
+    expect(current).toEqual({ ...legacy, followCampaigns: true });
+    await h.sessions.stop(current.ownerId, current.sessionId);
+    expect(await h.sessions.moveToCampaign(current, SUCCESSOR)).toBeNull();
+    expect(await h.sessions.getActive()).toBeNull();
+  });
+
+  it("transfers only an exact settled session, resetting room/result proofs and preserving the old attempts", async () => {
+    const h = setup(), other = createCreatorContinuousAutoBudgetStore(h.database);
+    await h.web.ensureSchema(); await h.sessions.ensureSchema();
+    const current = (await h.sessions.arm(followArm()))!;
+    expect(current.followCampaigns).toBe(true);
+    const oldWrite = operation(current, 300_000);
+    await h.web.create(oldWrite);
+    expect(await other.moveToCampaign(current, SUCCESSOR)).toBeNull(); // outstanding proposal
+    const pending = (await h.sessions.reserve(current, oldWrite.operationId, oldWrite.targetBudgetMinor))!;
+    expect(await other.moveToCampaign(current, SUCCESSOR)).toBeNull(); // stale authorizer
+    expect(await other.moveToCampaign(pending, SUCCESSOR)).toBeNull(); // exact pending authorizer
+    expect(await h.web.reserve(current.ownerId, oldWrite.operationId, "live")).toMatchObject({ status: "PROCESSING" });
+    expect(await h.web.finish(current.ownerId, oldWrite.operationId, { status: "APPLIED_VERIFIED", observedBudgetMinor: 300_000,
+      observedFingerprint: AFTER, reason: "BUDGET_READBACK_VERIFIED" })).toMatchObject({ status: "APPLIED_VERIFIED" });
+    const settled = (await h.sessions.settleVerified(pending, oldWrite.operationId, { budgetMinor: 300_000, fingerprint: AFTER }))!;
+    const moved = (await other.moveToCampaign(settled, SUCCESSOR))!;
+    expect(moved).toMatchObject({ sessionId: current.sessionId, authorizedAt: current.authorizedAt, ownerId: current.ownerId,
+      campaignId: SUCCESSOR.campaignId, previousCampaignId: current.campaignId, followCampaigns: true, status: "ACTIVE",
+      campaignMovedAt: expect.any(String), liveSessionId: null, lastVerifiedAt: null, lastOutcome: null,
+      baselineBudgetMinor: SUCCESSOR.budgetMinor, baselineFingerprint: SUCCESSOR.fingerprint,
+      baselineSettingsFingerprint: SUCCESSOR.settingsFingerprint, baselineNonRoiSettingsFingerprint: SUCCESSOR.nonRoiSettingsFingerprint,
+      policyRevision: SUCCESSOR.policyRevision, operationId: null });
+    expect(moved.lastBoundRoomStartedAt).toBeUndefined();
+    expect(await h.sessions.moveToCampaign(settled, { ...SUCCESSOR, campaignId: "12000000000010" })).toBeNull();
+    expect(await h.sessions.reserve(moved, oldWrite.operationId, 360_000)).toBeNull();
+    expect((await h.db.query(`SELECT campaign_id,operation_id FROM creator_continuous_auto_budget_attempts`)).rows)
+      .toEqual([{ campaign_id: current.campaignId, operation_id: oldWrite.operationId }]);
+    expect((await h.db.query(`SELECT previous_campaign_id,campaign_id FROM creator_continuous_auto_budget_campaign_moves`)).rows)
+      .toEqual([{ previous_campaign_id: current.campaignId, campaign_id: SUCCESSOR.campaignId }]);
+    const third = (await h.sessions.moveToCampaign(moved, { ...SUCCESSOR, campaignId: "12000000000010", fingerprint: "2".repeat(64) }))!;
+    expect(third.previousCampaignId).toBe(SUCCESSOR.campaignId);
+    expect(await h.sessions.moveToCampaign(third, { ...SUCCESSOR, campaignId: current.campaignId, fingerprint: "3".repeat(64) })).toBeNull();
+  });
+
+  it("isolates Creator authorization and blocks an unknown operation even after manual stop", async () => {
+    const h = setup(), other = createCreatorContinuousAutoBudgetStore(h.database, "ashopbytheta");
+    await h.web.ensureSchema(); await h.sessions.ensureSchema(); await other.ensureSchema();
+    const current = (await h.sessions.arm(followArm()))!;
+    expect(await other.moveToCampaign(current, SUCCESSOR)).toBeNull();
+    const write = operation(current, 300_000);
+    await h.web.create(write);
+    await h.web.reserve(current.ownerId, write.operationId, "live");
+    await h.web.finish(current.ownerId, write.operationId, { status: "OUTCOME_UNKNOWN", observedBudgetMinor: null, reason: "READBACK_UNVERIFIED" });
+    expect(await h.sessions.moveToCampaign(current, SUCCESSOR)).toBeNull();
+    expect(await h.sessions.getActive()).toEqual(current);
+    await h.sessions.stop(current.ownerId, current.sessionId);
+    expect(await h.sessions.moveToCampaign(current, SUCCESSOR)).toBeNull();
+    expect(await h.web.get(current.ownerId, write.operationId)).toMatchObject({ status: "OUTCOME_UNKNOWN" });
+  });
+
   it("bootstraps each room-only scope independently and never accepts a legacy spend-trend permit", async () => {
     const h = setup();
     const records: Array<{ sessions: typeof h.sessions; row: CreatorContinuousAutoBudgetSession; operationId: string }> = [];
@@ -162,7 +240,10 @@ describe("Ppan continuous Auto session", () => {
     await sessions.ensureSchema();
     const draft = arm({ evidenceMode: LIVE_ROOM_SPEND_TREND, liveSessionId: null });
     const old = (await sessions.arm(draft))!;
-    await h.db.exec(`ALTER TABLE ${table} DROP CONSTRAINT creator_ashop_cauto_session_non_roi_settings_v8,
+    await h.db.exec(`ALTER TABLE ${table} DROP CONSTRAINT creator_ashop_cauto_session_follow_campaigns_v10,
+      DROP CONSTRAINT creator_ashop_cauto_session_campaign_move_v10,
+      DROP COLUMN follow_campaigns,DROP COLUMN previous_campaign_id,DROP COLUMN campaign_moved_at,
+      DROP CONSTRAINT creator_ashop_cauto_session_non_roi_settings_v8,
       DROP COLUMN baseline_non_roi_settings_fingerprint,
       DROP CONSTRAINT creator_ashop_cauto_session_keep_rooms_v7,
       DROP CONSTRAINT creator_ashop_cauto_session_awaiting_live_v4,
@@ -406,7 +487,8 @@ describe("Ppan continuous Auto session", () => {
       const pending = (await sessions.getActive())!;
       expect(pending).toMatchObject({ ...old, status: "ACTIVE", operationId: pendingId });
       expect((await h.db.query(`SELECT * FROM ${table}`)).rows).toEqual([{ ...before, auto_detect_live: false, allow_exhausted_recovery: false,
-        keep_auto_across_rooms: false, last_bound_room_started_at: null, baseline_settings_fingerprint: null, baseline_non_roi_settings_fingerprint: null }]);
+        keep_auto_across_rooms: false, last_bound_room_started_at: null, baseline_settings_fingerprint: null, baseline_non_roi_settings_fingerprint: null,
+        follow_campaigns: false, previous_campaign_id: null, campaign_moved_at: null }]);
       expect(pending.autoDetectLive).toBeUndefined();
       expect(pending.allowExhaustedRecovery).toBeUndefined();
       await expect(h.db.query(`UPDATE ${table} SET auto_detect_live=true WHERE session_id=$1`, [old.sessionId]))

@@ -87,6 +87,10 @@ async function start({ viewerIds = "27,42", operatorIds = "27", extraCapConfigur
       return { sessionId: ID, startedAt: "2026-06-09T04:00:00.000Z" };
     }),
     stop: vi.fn(async (_owner: number, _session: string) => ({ stopped: true })),
+    enableCampaignFollow: vi.fn(async (_owner: number, _session: string, recheck: () => Promise<boolean>) => {
+      if (!await recheck()) throw new WebBudgetError("BUDGET_OPERATOR_DENIED", 403, "operator changed");
+      return { following: true as const };
+    }),
     tick: vi.fn(async () => {}),
   };
   const app = express();
@@ -95,6 +99,7 @@ async function start({ viewerIds = "27,42", operatorIds = "27", extraCapConfigur
   const diagnostics = vi.fn(async (_owner: number) => ({ history: [] }));
   const roomScope = (clientId: "ashopbytheta" | "myushop4" | "bubpa_shop189" | "koolkool888" | "boomkan") => ({ ...continuous,
     arm: vi.fn(continuous.arm.getMockImplementation()), stop: vi.fn(continuous.stop.getMockImplementation()),
+    enableCampaignFollow: vi.fn(continuous.enableCampaignFollow.getMockImplementation()),
     status: vi.fn(async (...args: Parameters<typeof continuous.status>) => ({ ...await continuous.status(...args), clientId })) });
   const shopRoom = roomScope("ashopbytheta"), myuRoom = roomScope("myushop4"), bubpaRoom = roomScope("bubpa_shop189"), koolRoom = roomScope("koolkool888");
   const boomService = mockScoped("boomkan").service, boomRoom = roomScope("boomkan");
@@ -214,6 +219,41 @@ describe("Automation web budget HTTP boundary", () => {
     expect(h.bubpaRoom.arm).not.toHaveBeenCalled();
     expect(h.continuous.arm).not.toHaveBeenCalled();
     expect(h.autoService.arm).not.toHaveBeenCalled();
+  });
+
+  it("passes future-campaign consent only for the exact fully-attested persistent arm payload", async () => {
+    const h = await start({ withVerifiedContinuous: true, withContinuous: true });
+    const payload = { expectedCampaignId: PREPARE.expectedCampaignId, expectedBudgetMinor: PREPARE.expectedBudgetMinor,
+      expectedPolicyRevision: 2, expectedLiveSessionId: null, nativeAutoOff: true, noConcurrentChanges: true,
+      evidenceMode: "verified-room-spend-trend", autoDetectLive: true, allowExhaustedRecovery: true, keepAutoAcrossRooms: true, followCampaigns: true };
+    for (const patch of [{ followCampaigns: false }, { autoDetectLive: false }, { allowExhaustedRecovery: false },
+      { keepAutoAcrossRooms: undefined }, { noConcurrentChanges: false }, { wrongCreator: "punpan_020" }]) {
+      expect((await h.post("/ashopbytheta/auto/arm", JSON.stringify({ ...payload, ...patch }))).status).toBe(400);
+    }
+    expect((await h.post("/ashopbytheta/auto/arm", JSON.stringify(payload))).status).toBe(200);
+    expect(h.shopRoom.arm).toHaveBeenCalledTimes(1);
+    expect(h.shopRoom.arm).toHaveBeenCalledWith(27, payload, expect.any(Function));
+    expect(h.continuous.arm).not.toHaveBeenCalled();
+  });
+
+  it("upgrades only the owner's existing session on explicit consent, without stopping or arming", async () => {
+    const h = await start({ withVerifiedContinuous: true, withContinuous: true });
+    const path = "/myushop4/auto/follow", payload = { sessionId: ID, acknowledgedCampaignFollow: true };
+    const read = await fetch(h.base + path, { headers: HEADERS });
+    expect(read.status).toBe(405);
+    expect(read.headers.get("allow")).toBe("POST");
+    expect((await h.post(path, JSON.stringify(payload), { ...HEADERS, Authorization: "Bearer report-admin" })).status).toBe(403);
+    expect((await h.post(path, JSON.stringify(payload), { ...HEADERS, Origin: "https://outside.example" })).status).toBe(403);
+    expect((await h.post(path, JSON.stringify({ ...payload, acknowledgedCampaignFollow: false }))).status).toBe(400);
+    expect((await h.post(path, JSON.stringify({ ...payload, campaignId: PREPARE.expectedCampaignId }))).status).toBe(400);
+    expect((await h.post(path, JSON.stringify({ ...payload, sessionId: "not-verified" }))).status).toBe(400);
+    expect(await (await h.post(path, JSON.stringify(payload))).json()).toEqual({ following: true });
+    expect(h.myuRoom.enableCampaignFollow).toHaveBeenCalledTimes(1);
+    expect(h.myuRoom.enableCampaignFollow).toHaveBeenCalledWith(27, ID, expect.any(Function));
+    for (const scope of [h.myuRoom, h.continuous]) {
+      expect(scope.arm).not.toHaveBeenCalled();
+      expect(scope.stop).not.toHaveBeenCalled();
+    }
   });
 
   it("keeps Boomkan readiness and persistent arm isolated from all existing Creator routes", async () => {

@@ -80,6 +80,8 @@ export interface WebBudgetAdapters {
   readPreArmContext?(expectedCampaignId: string): Promise<WebBudgetPreArmContext | null>;
   readScheduledLiveContext?(expectedCampaignId: string, expectedLiveSessionId?: string, autoDetectLive?: true): Promise<WebBudgetContext>;
   readAutoDetectContext?(expectedCampaignId: string, expectedLiveSessionId?: string): Promise<(WebBudgetPreArmContext & WebBudgetRoomEvidence) | null>;
+  /** Positive old inactivity and a later creation in this exact Creator scope. GET only. */
+  isPreviousCampaignInactive?(oldCampaignId: string, nextCampaignId: string): Promise<boolean>;
   dispatch(input: WebBudgetDispatch): Promise<{ outcome: WebBudgetOutcome; observedBudgetMinor?: number; observedFingerprint?: string;
     failureCode?: typeof WEB_BUDGET_PROVIDER_FAILURE_CODES[number] | typeof WEB_BUDGET_PRE_SEND_FAILURE_CODES[number] }>;
 }
